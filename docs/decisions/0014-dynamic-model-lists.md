@@ -11,13 +11,13 @@ Anthropic 的 Models API（`GET /v1/models`）會回報每個模型的 `lifecycl
 ## 決定
 
 1. **ChatGPT**：放行所有 `gpt-` 加數字開頭的模型，不再限制主版本；其他系列（如 `o3`）不列出。OAuth 的 `/models` 回應沒有能力欄位，所以不依能力過濾。
-2. **Claude 清單**由 `client.beta.models.list()` 取得，每把金鑰一份。10 分鐘後在背景更新，更新期間與失敗時沿用上一份成功的清單（失敗 1 分鐘後再試），只有第一次查詢要等結果。只列出本程式每次呼叫都需要的能力都具備的 `active` 模型：`structured_outputs`、`image_input`、`server_tools.web_search`、`thinking.types.adaptive`、`effort.medium`。
+2. **Claude 清單**由 `client.beta.models.list()` 取得，每把金鑰一份。10 分鐘後在背景更新，更新期間與失敗時沿用上一份成功的清單（失敗 1 分鐘後再試），只有每把金鑰的第一次查詢要等結果；從未成功時，背景重試期間直接用種子清單。單次查詢最多 15 秒、不重試。只列出本程式每次呼叫都需要的能力都具備的 `active` 模型：`structured_outputs`、`image_input`、`server_tools.web_search`、`thinking.types.adaptive`、`effort.medium`。
 3. **能力旗標取代名稱判斷**：
    - `capabilities.code_execution` 為 true 時用 `web_search_20260209`，否則用 `web_search_20250305`。官方說明這一欄代表程式碼能呼叫其他工具，也就是 web search 的動態過濾。
    - `allowed_fallback_models` 不是空的，才帶 `fallbacks: 'default'` 與 beta。Haiku 5.5 回傳空清單。
 4. **預設模型**：沒保存過模型時（`model` 為空字串），依清單選 Haiku 5.5；沒有它就選最新的 Haiku，再沒有就選清單最後一個。
-5. **不自動換模型**：保存的模型從清單消失（例如已淘汰）時保留原模型，設定頁標示「已不在可用清單」，旗標全關。之後呼叫失敗就照一般備援換下一個服務。只改啟用與順序時不檢查模型，新選的模型才要在清單裡。
-6. **保底**：沒有金鑰，或這把金鑰從未取得非空清單時，改用種子清單（`SEED_CLAUDE_MODELS`，原本的三個模型與相同旗標）。換新金鑰時，畫面送來的模型若不在新金鑰的清單，改存空字串（新金鑰的預設）。
+5. **不自動換模型**：保存的模型從清單消失（例如已淘汰）時保留原模型，設定頁標示「已不在可用清單」，旗標全關。之後若 API 回 404（模型不存在），換下一個服務；其他 404 照舊不換。只改啟用與順序時不檢查模型，新選的模型才要在清單裡。
+6. **保底**：沒有金鑰，或這把金鑰從未取得非空清單時，改用種子清單（`SEED_CLAUDE_MODELS`，原本的三個模型與相同旗標）。畫面顯示的是解析後的模型，送回同一個值視為沒改模型，原本的空字串（預設）不會被固定成某個模型。換新或清除金鑰時，改選的模型若不在新清單，改存空字串。
 
 ## 取捨
 

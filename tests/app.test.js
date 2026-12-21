@@ -587,7 +587,7 @@ function claudeMock() {
   // messages.countTokens 模擬金鑰驗證：claude.keyError 設定時丟出（401／網路錯誤等）。
   claude.factory = key => { claude.keys.push(key); return { messages: { countTokens: async params => {
     claude.validated.push(key); claude.validatedModel = params.model; if (claude.keyError) throw claude.keyError; return { input_tokens: 8 };
-  } }, beta: { models: { list: async function* () { claude.listed++; if (!claude.catalog) throw new Error('沒有模型清單'); yield* claude.catalog; } }, messages: { create: async params => {
+  } }, beta: { models: { list: async function* () { claude.listed++; if (claude.listGate) await claude.listGate; if (!claude.catalog) throw new Error('沒有模型清單'); yield* claude.catalog; } }, messages: { create: async params => {
     claude.calls.push(params); if (claude.gate) await claude.gate; // gate：測試可讓呼叫暫停，模擬進行中的分析
     if (claude.error) throw claude.error;
     const text = claude.reply ? claude.reply(params) : JSON.stringify({ name: 'Claude餐', items: [{ name: '測試飯', grams: 100 }] });
@@ -691,6 +691,46 @@ test('Claude 模型清單：依金鑰動態取得並快取；可選新模型並�
   claude.catalog = null;
   const seeded = (await (await providers(f, { providers: [{ id: 'claude', enabled: true, model: 'claude-sonnet-5-5' }], claudeApiKey: 'sk-ant-test-fake-1111' })).json()).providers.find(p => p.id === 'claude');
   assert.deepEqual(seeded.models.map(m => m.slug), ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']); assert.equal(seeded.model, 'claude-sonnet-5-5');
+});
+
+test('Claude 設定（code review 回歸）：刪除金鑰與切換啟用不被動態預設擋下或固定；並行要求不還原已刪除的金鑰；已淘汰模型 404 換服務；首次查詢失敗後不再阻塞', async t => {
+  const haiku6 = () => [modelInfo('claude-opus-6', { line: 'opus' }), modelInfo('claude-haiku-6', { line: 'haiku', dynamicSearch: false, fallbacks: [] })];
+  const claudeProvider = f => f.store.data.providers.find(p => p.id === 'claude');
+  const clock = { at: Date.parse('2026-12-01T00:00:00Z') };
+  const claude = claudeMock(); const f = await fixture(t, { anthropicFactory: claude.factory, now: () => new Date(clock.at) });
+  f.journal.putFood({ name: '測試飯', kcalPer100g: 130, source: 'manual' });
+  claude.catalog = haiku6(); const key = 'sk-ant-test-fake-0000';
+  await providers(f, { providers: [{ id: 'claude', enabled: true }, { id: 'chatgpt', enabled: true }], claudeApiKey: key });
+  // 畫面送回顯示中的預設（claude-haiku-6）：切換啟用不會把預設固定下來，刪除金鑰也不會 400。
+  const shown = (await (await providers(f)).json()).providers[0].model; assert.equal(shown, 'claude-haiku-6');
+  assert.equal((await providers(f, { providers: [{ id: 'claude', enabled: false, model: shown }, { id: 'chatgpt', enabled: true }] })).status, 200);
+  assert.equal(claudeProvider(f).model, '');
+  const listed = claude.listed;
+  assert.equal((await providers(f, { providers: [{ id: 'claude', enabled: true, model: shown }, { id: 'chatgpt', enabled: true }], claudeApiKey: '' })).status, 200);
+  assert.equal(claudeProvider(f).apiKey, ''); assert.equal(claudeProvider(f).model, '');
+  // 刪除後重新加入同一把金鑰：快取已清，重新查詢清單。
+  await providers(f, { providers: [{ id: 'claude', enabled: true }, { id: 'chatgpt', enabled: true }], claudeApiKey: key });
+  assert.ok(claude.listed > listed);
+  // 並行：只改順序的要求在等模型清單（這把金鑰的第一次查詢）時，金鑰被另一個要求刪除；前者完成後不可把金鑰寫回。
+  let open; claude.listGate = new Promise(r => { open = r; }); claudeProvider(f).apiKey = 'sk-ant-test-fake-9999';
+  const slow = providers(f, { providers: [{ id: 'chatgpt', enabled: true }, { id: 'claude', enabled: true }] });
+  await new Promise(r => setImmediate(r)); claudeProvider(f).apiKey = ''; open(); claude.listGate = null;
+  assert.equal((await slow).status, 200); assert.equal(claudeProvider(f).apiKey, ''); assert.equal(f.store.data.providers[0].id, 'chatgpt');
+  // 保存的模型已不在清單，Claude 第一順位回 404：換 ChatGPT；清單內的模型回 404 照舊不換。
+  claude.catalog = haiku6();
+  await providers(f, { providers: [{ id: 'claude', enabled: true }, { id: 'chatgpt', enabled: true }], claudeApiKey: 'sk-ant-test-fake-2222' });
+  claudeProvider(f).model = 'claude-retired'; claude.error = Object.assign(new Error('not found'), { status: 404 });
+  const moved = await f.analyze({ model: 'gpt-5.6-terra', text: '飯' });
+  assert.equal(moved.status, 'done'); assert.equal(moved.result.servedBy.provider, 'chatgpt');
+  claudeProvider(f).model = 'claude-opus-6';
+  const stopped = await f.analyze({ model: 'gpt-5.6-terra', text: '飯' });
+  assert.equal(stopped.status, 'error'); assert.match(stopped.error, /HTTP 404/); claude.error = null;
+  // 首次查詢失敗後，背景重試期間直接用種子清單，不等待（清單查詢卡住也能回應）。
+  claude.catalog = null;
+  await providers(f, { providers: [{ id: 'claude', enabled: true }, { id: 'chatgpt', enabled: true }], claudeApiKey: 'sk-ant-test-fake-3333' });
+  clock.at += 2 * 60000; claude.listGate = new Promise(() => {});
+  const seeded = (await (await providers(f)).json()).providers.find(p => p.id === 'claude');
+  assert.deepEqual(seeded.models.slice(0, 3).map(m => m.slug), ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']);
 });
 
 test('providersReady：只有 Claude 金鑰也能分析；請求的空 model 不影響 Claude', async t => {
@@ -1465,6 +1505,10 @@ test('條碼查不到改拍營養標示：只讀出一項標示時自動存檔�
   reply(item('舊標示果汁', null));
   const matched = await f.analyze({ model: 'gpt-5.6-terra', photo, barcode: other });
   assert.equal(matched.result.items[0].matched, true); assert.equal(matched.result.items[0].barcode, ''); assert.equal(f.journal.findByBarcode(other), null);
+  // 沒有照片（只有文字）時，即使模型回了標示熱量也不附條碼。
+  reply(item('文字標示茶', 30));
+  const typed = await f.analyze({ model: 'gpt-5.6-terra', text: '一瓶茶，標示每100ml 30大卡', barcode: other });
+  assert.equal(typed.result.items[0].source, 'label'); assert.equal(typed.result.items[0].barcode, undefined); assert.equal(f.journal.findByBarcode(other), null);
   // 朋友日誌（FRIENDS_CACHE 預設關閉）：餐點照存，共用食物庫不寫入。
   const shared = await fixture(t, { barcodeFetcher: offFetcher(), chatgptShared: true });
   shared.calls.reply = () => JSON.stringify({ name: '飲料', note: '', items: [item('朋友汽水', 40)] });

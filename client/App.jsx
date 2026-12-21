@@ -91,7 +91,7 @@ export default function App() {
   const [goalInput,setGoalInput]=useState('1800'); const [planForm,setPlanForm]=useState(null); const [planStep,setPlanStep]=useState(1); const [goalEdit,setGoalEdit]=useState(null);
   const [weightData,setWeightData]=useState(null); // 體重狀態 { weights, current }，由伺服器提供（目前體重的唯一來源），體重卡片與計劃、營養目標共用
   const [theme,setTheme]=useState(()=>{try{const v=localStorage.getItem('theme');return v==='light'||v==='dark'?v:'system';}catch{return 'system';}});
-  const album=useRef(null); const threadEnd=useRef(null); const pane=useRef(null); const drag=useRef(null); const lastInput=useRef(null);
+  const album=useRef(null); const threadEnd=useRef(null); const pane=useRef(null); const drag=useRef(null); const lastInput=useRef(null); const jobCodes=useRef({}); // 工作 id → 建立時帶的條碼，重試同一個工作時沿用
   const csrf=useRef(''); const repeatBusy=useRef(false); const candidateSeq=useRef(0); const weightSeq=useRef(latest()).current; const onScreen=useRef(screen); onScreen.current=screen; const active=status?.accounts.find(a=>a.client_id===status.activeId);
   const sum=meals.reduce((s,m)=>s+m.kcal,0); const remaining=settings.goal-sum; const candidatesShown=showCandidates({day,today:today(),candidates});
   const filteredFoods=foods.filter(f=>(f.name+' '+f.aliases.join(' ')).toLowerCase().includes(query.toLowerCase())&&(group==='全部'||foodGroup(f)===group));
@@ -170,7 +170,7 @@ export default function App() {
     if(!input.text.trim()&&!input.photo)return;
     if(needModel()){setScreen('settings');return;}
     setLabelCode('');lastInput.current=input;setPhoto(input.photo);setText(input.text);setError('');setSteps([]);setDraft(null);setJobId(null);setBusy(true);setScreen('result');
-    try{const {id}=await api('/api/analyze',{...input,model:settings.model,fallback:settings.fallback});setJobId(id);}catch(e){setBusy(false);setError(e.message);}
+    try{const {id}=await api('/api/analyze',{...input,model:settings.model,fallback:settings.fallback});if(input.barcode)jobCodes.current[id]=input.barcode;setJobId(id);}catch(e){setBusy(false);setError(e.message);}
   }
   // 條碼（ADR 0013）：命中結果不走背景 job，放進「記一餐」草稿讓使用者確認克數再保存（沿用 save 與 shareFoods 規則）。
   function barcodeFound(r){lastInput.current=null;setPhoto('');setText('');setSteps([]);setError('');setDraft({...barcodeDraft(r,{day,time:nowTime(),id:crypto.randomUUID()}),via:'barcode'});setScreen('result');}
@@ -186,7 +186,7 @@ export default function App() {
   // 完成的辨識已由伺服器存成餐點：載入當天日誌、移除辨識紀錄，打開這筆餐點。
   async function showSaved(j){try{const m=await api('/api/meals/'+j.mealId);setDay(m.day);await loadJournal(m.day);await dropJob(j.id).catch(()=>{});setText('');setPhoto('');setDetail(m);setScreen('detail');setError('');notify(`${j.kind==='relookup'?'已更新':'已自動記錄'}「${m.name}」 +${fmt(m.kcal)} kcal`);}catch(e){setError(e.message);}}
   async function openJob(id){try{const j=await api('/api/jobs/'+id);lastInput.current={text:j.text||'',photo:j.photo||''};setPhoto(j.photo||'');setText(j.text||'');setError('');setDraft(null);setSteps([]);setJobId(id);setBusy(true);setScreen('result');showJob(j);}catch(e){setError(e.message);}}
-  async function retryJob(id){try{const j=await api('/api/jobs/'+id);await dropJob(id);analyze({text:j.text||'',photo:j.photo||'',barcode:id===jobId?lastInput.current?.barcode:undefined});}catch(e){setError(e.message);}}
+  async function retryJob(id){try{const j=await api('/api/jobs/'+id);await dropJob(id);analyze({text:j.text||'',photo:j.photo||'',barcode:jobCodes.current[id]});}catch(e){setError(e.message);}}
   async function cancelJob(){try{await dropJob(jobId);setBusy(false);setJobId(null);setError('已取消辨識，尚未新增紀錄。');}catch(e){setError(e.message);}}
   // 結果畫面開著且辨識中才輪詢；用不含照片的清單，順便更新首頁狀態。
   useEffect(()=>{if(screen!=='result'||!busy||!jobId)return;let stop=false;
@@ -299,7 +299,7 @@ export default function App() {
     {screen==='admin'&&<Admin api={api} onBack={goHome} onError={setError} source={source} sourceDetails={sourceDetails}/>}
     {screen==='barcode'&&<Barcode api={api} onBack={goHome} onFound={barcodeFound} onLabel={code=>{setLabelCode(code);setError('');setScreen('camera');}} onManual={manualDraft} onAnalyze={analyzeBarcode} needModel={needModel} model={settings.model} onError={setError} aiBlocked={aiBlockedReason(status)}/>}
     {screen==='camera'&&<Camera onBack={goHome} onPhoto={selectPhoto} onAlbum={()=>album.current.click()}/>}
-    {screen==='compose'&&<div className="screen">{back('這一餐的照片')}<div className="scroll page-pad"><img className="photo-preview" src={photo} alt="準備分析的餐點"/><div className="card"><label>補充份量、品牌或做法<textarea value={text} onChange={e=>setText(e.target.value)} placeholder="例如：飯大約半碗、雞腿有去皮"/></label>{labelCode&&<p className="notice">條碼 {labelCode}：照片讀出營養標示時，會把條碼連到這個食品，下次掃描直接帶出。</p>}<p className="muted tiny">照片會壓縮後送至設定的 AI 服務（OpenAI 或 Anthropic）辨識。重量與隱藏油量仍需你確認。</p><button className="primary full" onClick={()=>analyze()}>辨識這一餐</button></div><button className="outline full" onClick={()=>album.current.click()}>換一張照片</button></div></div>}
+    {screen==='compose'&&<div className="screen">{back('這一餐的照片')}<div className="scroll page-pad"><img className="photo-preview" src={photo} alt="準備分析的餐點"/><div className="card"><label>補充份量、品牌或做法<textarea value={text} onChange={e=>setText(e.target.value)} placeholder="例如：飯大約半碗、雞腿有去皮"/></label>{labelCode&&<p className="notice">條碼 {labelCode}：照片只讀出一項營養標示時，會試著把條碼連到這個食品，下次掃描就能直接帶出（拆成多項、沒讀到標示，或這本日誌不寫入共用食物庫時不會連結）。</p>}<p className="muted tiny">照片會壓縮後送至設定的 AI 服務（OpenAI 或 Anthropic）辨識。重量與隱藏油量仍需你確認。</p><button className="primary full" onClick={()=>analyze()}>辨識這一餐</button></div><button className="outline full" onClick={()=>album.current.click()}>換一張照片</button></div></div>}
     {screen==='result'&&<div className="screen">{back('記一餐')}<div className="scroll thread">
       {(photo||text)&&!draft?.id&&<div className="user-bubble">{photo?<img src={photo} alt="這餐照片"/>:<p>{text}</p>}</div>}
       {steps.map((s,i)=><div className="step-bubble" key={i}><small>✓ {s.label}</small><p>{s.message}</p></div>)}

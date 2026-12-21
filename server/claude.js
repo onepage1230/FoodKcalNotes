@@ -20,7 +20,7 @@ const usable = m => { const c = m.capabilities; return m.lifecycle === 'active' 
 // capabilities.code_execution 代表模型能讓程式碼呼叫其他工具，也就是 web search 的動態過濾。
 export async function listClaudeModels(client) {
   const list = [];
-  for await (const m of client.beta.models.list({ limit: 1000, betas: [FALLBACK_BETA] }, { timeout: 15000 }))
+  for await (const m of client.beta.models.list({ limit: 1000, betas: [FALLBACK_BETA] }, { timeout: 15000, maxRetries: 0 })) // 最多等 15 秒，不重試
     if (usable(m)) list.push({ slug: m.id, display_name: m.display_name || m.id, line: m.line || null,
       dynamicSearch: ok(m.capabilities.code_execution), fallback: (m.allowed_fallback_models || []).length > 0 });
   return list;

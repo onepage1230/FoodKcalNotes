@@ -157,16 +157,17 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   // 帳號清單只含與 /api/status 相同的安全欄位（不含 token）；/api/providers 只在本機開放。
   const accountsView = remote => store.data.accounts.map(a => ({ client_id: a.client_id, email: remote ? '' : a.email, name: remote ? '' : a.name,
     signedIn: !!a.access_token, planEnabled: a.scopes?.includes('chatgpt.tokens.use.direct') || false }));
-  // Claude 模型清單（每把金鑰一份）：10 分鐘後在背景更新，更新期間與更新失敗時沿用上一份成功的清單，失敗 1 分鐘後再試；
-  // 第一次查詢要等結果，並行要求共用同一次查詢。沒有金鑰，或從未取得非空清單時用種子清單。
+  // Claude 模型清單（每把金鑰一份）：10 分鐘後在背景更新，更新期間與更新失敗時沿用上一份成功的清單，失敗 1 分鐘後再試。
+  // 只有每把金鑰的第一次查詢要等結果（並行要求共用同一次查詢）；之後從未取得非空清單的，在背景重試期間直接用種子清單。
+  // 金鑰被換掉、清除或驗證失敗時刪除它的項目。
   const claudeCatalogs = new Map();
   function claudeModels(apiKey) {
     if (!apiKey) return Promise.resolve(SEED_CLAUDE_MODELS);
-    let entry = claudeCatalogs.get(apiKey); if (!entry) claudeCatalogs.set(apiKey, entry = { until: 0, list: null, pending: null });
+    let entry = claudeCatalogs.get(apiKey); if (!entry) claudeCatalogs.set(apiKey, entry = { until: 0, list: null, pending: null, tried: false });
     if (entry.until <= now().getTime() && !entry.pending)
       entry.pending = listClaudeModels(anthropicFactory(apiKey)).then(list => { if (list.length) entry.list = list; entry.until = now().getTime() + 600000; },
-        () => { entry.until = now().getTime() + 60000; }).finally(() => { entry.pending = null; });
-    return entry.list ? Promise.resolve(entry.list) : Promise.resolve(entry.pending).then(() => entry.list || SEED_CLAUDE_MODELS);
+        () => { entry.until = now().getTime() + 60000; }).finally(() => { entry.pending = null; entry.tried = true; });
+    return entry.list || entry.tried ? Promise.resolve(entry.list || SEED_CLAUDE_MODELS) : entry.pending.then(() => entry.list || SEED_CLAUDE_MODELS);
   }
   // 保存的模型 → 實際使用的模型與能力旗標；不在清單的（例如已淘汰）沿用名稱、旗標全關。
   const claudeModel = (models, saved) => { const slug = saved || defaultClaudeModel(models);
@@ -187,8 +188,11 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
     const list = []; let skipped = null;
     for (const p of config.filter(p => providerReady(p, req))) {
       if (p.id === 'claude') {
-        const m = claudeModel(await claudeModels(p.apiKey), p.model);
-        list.push({ id: 'claude', model: m.slug, label: m.display_name, call: claudeInfer(anthropicFactory(p.apiKey), m.slug, m) });
+        const models = await claudeModels(p.apiKey); const m = claudeModel(models, p.model); const call = claudeInfer(anthropicFactory(p.apiKey), m.slug, m);
+        // 不在清單的模型（例如已淘汰）回 404 時換下一個服務；其他 404 照舊不換。
+        const gone = !models.some(x => x.slug === m.slug);
+        list.push({ id: 'claude', model: m.slug, label: m.display_name, call: !gone ? call
+          : async (body, signal) => { try { return await call(body, signal); } catch (error) { throw error?.status === 404 ? Object.assign(error, { modelGone: true }) : error; } } });
         continue;
       }
       const account = active(); let found;
@@ -379,18 +383,22 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
     if (claudeApiKey !== undefined && (typeof claudeApiKey !== 'string' || claudeApiKey.length > 300 || !/^[!-~]*$/.test(claudeApiKey.trim())))
       return res.status(400).json({ error: 'Claude API key 格式不正確。' });
     // 新金鑰先用免費的 Token Counting API 以所選模型驗證，失敗就不保存；空字串直接刪除金鑰。
-    // 所選模型要在這把金鑰（新的或原本的）的模型清單裡；沿用原本保存的模型（可能已淘汰）不檢查，才能只改啟用與順序。
-    // 換新金鑰時，畫面送來的模型來自舊清單：不在新金鑰的清單就改用新金鑰的預設（空字串）。
+    // 畫面顯示的是解析後的模型（未選時顯示清單的預設）：沒送、或送回畫面上的同一個值，代表沒改模型，保留原設定（空字串仍是「預設」）。
+    // 改了模型：只改設定時要在目前金鑰的清單裡；同時換金鑰或清除金鑰時，不在新清單就改用預設（空字串），不擋保存。
     const newKey = claudeApiKey?.trim(); const oldClaude = current.find(p => p.id === 'claude');
     const wanted = providers.find(p => p.id === 'claude')?.model;
-    const models = await claudeModels(claudeApiKey === undefined ? oldClaude.apiKey : newKey); const listed = models.some(m => m.slug === wanted);
-    if (wanted && !listed && wanted !== oldClaude.model && !newKey) return res.status(400).json({ error: 'AI 服務設定不正確。' });
-    const claudeChoice = wanted === undefined ? oldClaude.model : newKey && !listed ? '' : wanted;
+    const shown = claudeModel(await claudeModels(oldClaude.apiKey), oldClaude.model).slug;
+    const changed = !!wanted && wanted !== shown && wanted !== oldClaude.model;
+    const models = claudeApiKey === undefined ? await claudeModels(oldClaude.apiKey) : await claudeModels(newKey); const listed = models.some(m => m.slug === wanted);
+    if (changed && !listed && claudeApiKey === undefined) return res.status(400).json({ error: 'AI 服務設定不正確。' });
+    const claudeChoice = !changed ? oldClaude.model : listed ? wanted : '';
     if (newKey) {
       try { await validateClaudeKey(anthropicFactory, newKey, claudeModel(models, claudeChoice).slug); }
-      catch (error) { return res.status(400).json({ error: error.message }); }
-      current = providerConfig(); if (oldClaude.apiKey) claudeCatalogs.delete(oldClaude.apiKey);
+      catch (error) { if (newKey !== oldClaude.apiKey) claudeCatalogs.delete(newKey); return res.status(400).json({ error: error.message }); }
     }
+    // 上面等待期間可能有另一個要求改了設定：以最新的設定為準，金鑰沒在這次要求中變更就沿用最新的。
+    current = providerConfig(); const latestKey = current.find(p => p.id === 'claude').apiKey;
+    if (claudeApiKey !== undefined && latestKey && latestKey !== newKey) claudeCatalogs.delete(latestKey);
     // 未列出的服務保留原設定並排在最後。
     store.data.providers = [...providers.map(p => p.id), ...current.map(p => p.id).filter(id => !ids.includes(id))].map(id => {
       const old = current.find(p => p.id === id); const next = providers.find(p => p.id === id) || old;

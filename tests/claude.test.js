@@ -100,7 +100,7 @@ test('Claude 模型清單：只列出本程式需要的能力都具備的 active
     modelInfo('claude-no-medium', { missing: c => { c.effort.medium.supported = false; } })];
   const fake = { beta: { models: { list: async function* (p, o) { params = p; options = o; yield* catalog; } } } };
   const list = await listClaudeModels(fake);
-  assert.deepEqual(params.betas, ['server-side-fallback-2026-07-01']); assert.equal(options.timeout, 15000);
+  assert.deepEqual(params.betas, ['server-side-fallback-2026-07-01']); assert.equal(options.timeout, 15000); assert.equal(options.maxRetries, 0);
   assert.deepEqual(list, [
     { slug: 'claude-opus-6', display_name: 'claude-opus-6 名稱', line: 'opus', dynamicSearch: true, fallback: true },
     { slug: 'claude-haiku-5-5', display_name: 'claude-haiku-5-5 名稱', line: 'haiku', dynamicSearch: false, fallback: false },
