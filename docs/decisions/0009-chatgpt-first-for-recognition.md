@@ -31,7 +31,7 @@
 
 ## 做法
 
-1. **預設值**：`server/app.js` 的 `providerConfig()` 預設為 ChatGPT（啟用）、Claude（未啟用，模型為 `DEFAULT_CLAUDE_MODEL`，即 `server/claude.js` 的 Haiku 5.5，沒有 API key）。
+1. **預設值**：`server/app.js` 的 `providerConfig()` 預設為 ChatGPT（啟用）、Claude（未啟用，沒有 API key；模型未選時依模型清單預設 Haiku 5.5，見 [0014](0014-dynamic-model-lists.md)）。
 2. **使用者可調整**：在「設定 → AI 服務」可以改順序、啟用或停用；保存的順序優先於預設順序。
 3. **可用才列入**：`providerChain()` 依序列出啟用且可用的服務（ChatGPT 要已登入且有方案授權，Claude 要有 API key）；ChatGPT 所選模型不可用時略過。
 4. **只在特定錯誤時備援**：`server/food-routes.js` 的 `fallbackWorthy()` 判斷是否換下一個服務：HTTP 400、401、403、429、5xx、逾時（已重試 1 次）、網路錯誤，以及額度、限流等訊息。回傳內容格式錯誤、Claude 拒絕、使用者中止則不換。

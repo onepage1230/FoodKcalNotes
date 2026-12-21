@@ -4,13 +4,10 @@ import { createOAuth, createTransaction, random, RESOURCE, ISSUER } from './oaut
 import { attachFoodRoutes, fallbackWorthy } from './food-routes.js';
 import { createBarcodeLookup } from './barcode.js';
 import { collectResponse } from './food-analysis.js';
-import { CLAUDE_MODELS, DEFAULT_CLAUDE_MODEL, claudeInfer, createClaudeClient, validateClaudeKey } from './claude.js';
+import { SEED_CLAUDE_MODELS, defaultClaudeModel, listClaudeModels, claudeInfer, createClaudeClient, validateClaudeKey } from './claude.js';
 
-// 只開放 GPT 主版本 < 6 的模型；無法辨識版本的 slug 一律不開放。
-export function allowedModel(slug) {
-  const match = /^gpt-(\d+)(?:\.\d+)?(?:-|$)/i.exec(String(slug));
-  return !!match && Number(match[1]) < 6;
-}
+// ChatGPT 模型清單只列 GPT 系列（gpt- 加數字開頭，不限主版本）；其他系列不開放（ADR 0014）。
+export const allowedModel = slug => /^gpt-\d/i.test(String(slug));
 
 // 正式畫面的 Content-Security-Policy：只允許同源腳本與 index.html 內的 inline 腳本（以 SHA-256 雜湊列出）。
 // 照片預覽用 data:／blob:；登入表單 POST 後會 303 轉到 OpenAI 授權頁，form-action 需包含它。
@@ -137,9 +134,10 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   // ChatGPT 的模型沿用各日誌的 settings.model（請求帶來的 model），這裡不保存。
   function providerConfig() {
     const saved = Array.isArray(store.data.providers) ? store.data.providers : [];
-    const defaults = [{ id: 'chatgpt', enabled: true }, { id: 'claude', enabled: false, model: DEFAULT_CLAUDE_MODEL, apiKey: '' }];
+    // Claude 的 model 空字串代表「依模型清單的預設」；保存過的模型即使已不在清單也保留，不自動換掉。
+    const defaults = [{ id: 'chatgpt', enabled: true }, { id: 'claude', enabled: false, model: '', apiKey: '' }];
     const list = defaults.map(d => ({ ...d, ...saved.find(p => p?.id === d.id) }))
-      .map(p => p.id === 'claude' && !CLAUDE_MODELS.some(m => m.slug === p.model) ? { ...p, model: DEFAULT_CLAUDE_MODEL } : p);
+      .map(p => p.id === 'claude' && typeof p.model !== 'string' ? { ...p, model: '' } : p);
     return list.sort((a, b) => (saved.findIndex(p => p?.id === a.id) + 1 || 9) - (saved.findIndex(p => p?.id === b.id) + 1 || 9));
   }
   // ChatGPT 額度預設只供擁有者（本機或 OWNER_LOGIN）使用；CHATGPT_SHARED=1 才開放朋友，朋友的服務順序直接略過 ChatGPT。
@@ -159,9 +157,27 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   // 帳號清單只含與 /api/status 相同的安全欄位（不含 token）；/api/providers 只在本機開放。
   const accountsView = remote => store.data.accounts.map(a => ({ client_id: a.client_id, email: remote ? '' : a.email, name: remote ? '' : a.name,
     signedIn: !!a.access_token, planEnabled: a.scopes?.includes('chatgpt.tokens.use.direct') || false }));
-  function providersView() {
-    return { providers: providerConfig().map(p => ({ id: p.id, label: p.id === 'claude' ? 'Claude' : 'ChatGPT', enabled: !!p.enabled,
-      model: p.id === 'claude' ? p.model : '', models: p.id === 'claude' ? CLAUDE_MODELS : [], ready: providerReady(p),
+  // Claude 模型清單（每把金鑰一份）：10 分鐘後在背景更新，更新期間與更新失敗時沿用上一份成功的清單，失敗 1 分鐘後再試；
+  // 第一次查詢要等結果，並行要求共用同一次查詢。沒有金鑰，或從未取得非空清單時用種子清單。
+  const claudeCatalogs = new Map();
+  function claudeModels(apiKey) {
+    if (!apiKey) return Promise.resolve(SEED_CLAUDE_MODELS);
+    let entry = claudeCatalogs.get(apiKey); if (!entry) claudeCatalogs.set(apiKey, entry = { until: 0, list: null, pending: null });
+    if (entry.until <= now().getTime() && !entry.pending)
+      entry.pending = listClaudeModels(anthropicFactory(apiKey)).then(list => { if (list.length) entry.list = list; entry.until = now().getTime() + 600000; },
+        () => { entry.until = now().getTime() + 60000; }).finally(() => { entry.pending = null; });
+    return entry.list ? Promise.resolve(entry.list) : Promise.resolve(entry.pending).then(() => entry.list || SEED_CLAUDE_MODELS);
+  }
+  // 保存的模型 → 實際使用的模型與能力旗標；不在清單的（例如已淘汰）沿用名稱、旗標全關。
+  const claudeModel = (models, saved) => { const slug = saved || defaultClaudeModel(models);
+    return models.find(m => m.slug === slug) || { slug, display_name: SEED_CLAUDE_MODELS.find(m => m.slug === slug)?.display_name || slug }; };
+  async function providersView() {
+    const config = providerConfig(); const claude = config.find(p => p.id === 'claude');
+    const models = await claudeModels(claude.apiKey); const current = claudeModel(models, claude.model);
+    const options = [...models, ...(models.some(m => m.slug === current.slug) ? [] : [{ ...current, display_name: `${current.display_name}（已不在可用清單）` }])]
+      .map(({ slug, display_name }) => ({ slug, display_name }));
+    return { providers: config.map(p => ({ id: p.id, label: p.id === 'claude' ? 'Claude' : 'ChatGPT', enabled: !!p.enabled,
+      model: p.id === 'claude' ? current.slug : '', models: p.id === 'claude' ? options : [], ready: providerReady(p),
       ...(p.id === 'claude' && p.apiKey && { keyHint: `••••${p.apiKey.slice(-4)}`, keyAddedAt: p.keyAddedAt || null }),
       ...(p.id === 'chatgpt' && { accounts: accountsView(false), activeId: store.data.activeId, shared: chatgptShared }) })) };
   }
@@ -171,7 +187,8 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
     const list = []; let skipped = null;
     for (const p of config.filter(p => providerReady(p, req))) {
       if (p.id === 'claude') {
-        list.push({ id: 'claude', model: p.model, label: CLAUDE_MODELS.find(m => m.slug === p.model).display_name, call: claudeInfer(anthropicFactory(p.apiKey), p.model) });
+        const m = claudeModel(await claudeModels(p.apiKey), p.model);
+        list.push({ id: 'claude', model: m.slug, label: m.display_name, call: claudeInfer(anthropicFactory(p.apiKey), m.slug, m) });
         continue;
       }
       const account = active(); let found;
@@ -351,22 +368,28 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
     res.json({ ok: true, warning: revoked ? null : '已在本機登出，但未確認遠端撤銷；可至 ChatGPT 設定中中斷此 App 的連線。' });
   });
   app.get('/api/models', async (req, res) => res.json({ models: chatgptFor(req) ? await models(signedIn()) : [] }));
-  app.get('/api/providers', (req, res) => res.json(providersView()));
+  app.get('/api/providers', async (req, res) => res.json(await providersView()));
   app.post('/api/providers', async (req, res) => {
     const { providers, claudeApiKey } = req.body;
     const ids = Array.isArray(providers) ? providers.map(p => p?.id) : [];
     let current = providerConfig();
     if (!ids.length || new Set(ids).size !== ids.length || ids.some(id => !current.some(p => p.id === id)) ||
-      providers.some(p => typeof p.enabled !== 'boolean' || (p.id === 'claude' && p.model !== undefined && !CLAUDE_MODELS.some(m => m.slug === p.model))))
+      providers.some(p => typeof p.enabled !== 'boolean' || (p.id === 'claude' && p.model !== undefined && (typeof p.model !== 'string' || p.model.length > 100))))
       return res.status(400).json({ error: 'AI 服務設定不正確。' });
     if (claudeApiKey !== undefined && (typeof claudeApiKey !== 'string' || claudeApiKey.length > 300 || !/^[!-~]*$/.test(claudeApiKey.trim())))
       return res.status(400).json({ error: 'Claude API key 格式不正確。' });
     // 新金鑰先用免費的 Token Counting API 以所選模型驗證，失敗就不保存；空字串直接刪除金鑰。
-    const newKey = claudeApiKey?.trim();
+    // 所選模型要在這把金鑰（新的或原本的）的模型清單裡；沿用原本保存的模型（可能已淘汰）不檢查，才能只改啟用與順序。
+    // 換新金鑰時，畫面送來的模型來自舊清單：不在新金鑰的清單就改用新金鑰的預設（空字串）。
+    const newKey = claudeApiKey?.trim(); const oldClaude = current.find(p => p.id === 'claude');
+    const wanted = providers.find(p => p.id === 'claude')?.model;
+    const models = await claudeModels(claudeApiKey === undefined ? oldClaude.apiKey : newKey); const listed = models.some(m => m.slug === wanted);
+    if (wanted && !listed && wanted !== oldClaude.model && !newKey) return res.status(400).json({ error: 'AI 服務設定不正確。' });
+    const claudeChoice = wanted === undefined ? oldClaude.model : newKey && !listed ? '' : wanted;
     if (newKey) {
-      try { await validateClaudeKey(anthropicFactory, newKey, providers.find(p => p.id === 'claude')?.model || current.find(p => p.id === 'claude').model); }
+      try { await validateClaudeKey(anthropicFactory, newKey, claudeModel(models, claudeChoice).slug); }
       catch (error) { return res.status(400).json({ error: error.message }); }
-      current = providerConfig();
+      current = providerConfig(); if (oldClaude.apiKey) claudeCatalogs.delete(oldClaude.apiKey);
     }
     // 未列出的服務保留原設定並排在最後。
     store.data.providers = [...providers.map(p => p.id), ...current.map(p => p.id).filter(id => !ids.includes(id))].map(id => {
@@ -374,10 +397,10 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
       if (id !== 'claude') return { id, enabled: next.enabled };
       const key = claudeApiKey === undefined ? { apiKey: old.apiKey, keyAddedAt: old.keyAddedAt }
         : newKey ? { apiKey: newKey, keyAddedAt: new Date().toISOString() } : { apiKey: '' };
-      return { id, enabled: next.enabled, model: next.model || old.model, ...key };
+      return { id, enabled: next.enabled, model: claudeChoice, ...key };
     });
     store.save();
-    res.json(providersView());
+    res.json(await providersView());
   });
   if (journal) attachFoodRoutes(app, { barcodeLookup: createBarcodeLookup({ fetcher: barcodeFetcher, now, contact: barcodeContact }), journal, requireProvider, providerChain, running, usesChatgpt: chatgptFor, friendsCache, friendsDailyLimit, now });
   // Vite 或靜態畫面會在 server.js 接上，因此回傳獨立的錯誤 middleware。
