@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useReducer, useRef, useState } from 'react';
 import Admin from './Admin.jsx';
 import { planProgress, planLineSpec, planToSave, restartPlan, effectiveStartGoal, planSummary, planTrendNote, planPreviewText, planSaveNote } from './plan.js';
 import { planContext } from './plan-context.js';
@@ -10,6 +10,7 @@ import { NUTRIENTS, nutrientValue, nutrientTotals, kcalMismatch } from './nutrie
 import { showCandidates } from './candidate-view.js';
 import Barcode from './Barcode.jsx';
 import { barcodeDraft, withBarcode, aiBlockedReason } from './barcode-view.js';
+import { initialLabelCodes, labelCodes } from './label-code.js';
 
 const fmt = n => Math.round(n).toLocaleString('en-US');
 const restartConfirmText = (kg, goal) => `以目前體重 ${kg} 公斤、今天與每日目標 ${fmt(goal)} kcal 為新起點重新開始？原本的起始體重、開始日與預計達成日會被取代。`;
@@ -80,7 +81,7 @@ export default function App() {
   const [screen,setScreen]=useState('home');
   const [status,setStatus]=useState(null); const [models,setModels]=useState([]);
   // 條碼查不到後改拍營養標示：記住條碼，下一次照片分析帶給伺服器；離開這條路徑（回首頁、改用其他入口）就清掉，免得連到別的照片。
-  const [labelCode,setLabelCode]=useState('');
+  const [codes,codeEvent]=useReducer(labelCodes,initialLabelCodes);
   const [settings,setSettings]=useState({goal:1800,fallback:'web',model:''});
   const [day,setDay]=useState(today); const [meals,setMeals]=useState([]); const [week,setWeek]=useState([]); const [since,setSince]=useState(''); const [streak,setStreak]=useState(0); const [dayNutrients,setDayNutrients]=useState(null); const [candidates,setCandidates]=useState([]); const [goalsSince,setGoalsSince]=useState('');
   const [text,setText]=useState(''); const [photo,setPhoto]=useState('');
@@ -91,7 +92,7 @@ export default function App() {
   const [goalInput,setGoalInput]=useState('1800'); const [planForm,setPlanForm]=useState(null); const [planStep,setPlanStep]=useState(1); const [goalEdit,setGoalEdit]=useState(null);
   const [weightData,setWeightData]=useState(null); // 體重狀態 { weights, current }，由伺服器提供（目前體重的唯一來源），體重卡片與計劃、營養目標共用
   const [theme,setTheme]=useState(()=>{try{const v=localStorage.getItem('theme');return v==='light'||v==='dark'?v:'system';}catch{return 'system';}});
-  const album=useRef(null); const threadEnd=useRef(null); const pane=useRef(null); const drag=useRef(null); const lastInput=useRef(null); const jobCodes=useRef({}); // 工作 id → 建立時帶的條碼，重試同一個工作時沿用
+  const album=useRef(null); const threadEnd=useRef(null); const pane=useRef(null); const drag=useRef(null); const lastInput=useRef(null);
   const csrf=useRef(''); const repeatBusy=useRef(false); const candidateSeq=useRef(0); const weightSeq=useRef(latest()).current; const onScreen=useRef(screen); onScreen.current=screen; const active=status?.accounts.find(a=>a.client_id===status.activeId);
   const sum=meals.reduce((s,m)=>s+m.kcal,0); const remaining=settings.goal-sum; const candidatesShown=showCandidates({day,today:today(),candidates});
   const filteredFoods=foods.filter(f=>(f.name+' '+f.aliases.join(' ')).toLowerCase().includes(query.toLowerCase())&&(group==='全部'||foodGroup(f)===group));
@@ -163,14 +164,14 @@ export default function App() {
   }
   const shiftDay=n=>{const d=new Date(day+'T12:00:00');d.setDate(d.getDate()+n);const target=today(d);return ()=>chooseDay(target,week.some(h=>h.day===target));};
   async function selectPhoto(file){setError('');try{const data=await compressPhoto(file);setPhoto(data);setText('');setScreen('compose');}catch(e){setError(e.message);}}
-  function goHome(){setBusy(false);setScreen('home');setError('');setLabelCode('');}
-  function manualDraft(){setLabelCode('');setError('');setPhoto('');setText('');lastInput.current=null;setDraft({name:'',day,time:nowTime(),photo:'',items:[],note:'',warnings:[]});setSteps([]);setScreen('result');}
+  function goHome(){setBusy(false);setScreen('home');setError('');codeEvent({type:'home'});}
+  function manualDraft(){codeEvent({type:'manual'});setError('');setPhoto('');setText('');lastInput.current=null;setDraft({name:'',day,time:nowTime(),photo:'',items:[],note:'',warnings:[]});setSteps([]);setScreen('result');}
   // 辨識在伺服器背景執行：離開畫面只停止輪詢，不會取消；完成時伺服器直接記錄餐點，之後可再編輯。
-  async function analyze(input={text,photo,barcode:labelCode}) {
+  async function analyze(input={text,photo,barcode:codes.pending}) {
     if(!input.text.trim()&&!input.photo)return;
     if(needModel()){setScreen('settings');return;}
-    setLabelCode('');lastInput.current=input;setPhoto(input.photo);setText(input.text);setError('');setSteps([]);setDraft(null);setJobId(null);setBusy(true);setScreen('result');
-    try{const {id}=await api('/api/analyze',{...input,model:settings.model,fallback:settings.fallback});if(input.barcode)jobCodes.current[id]=input.barcode;setJobId(id);}catch(e){setBusy(false);setError(e.message);}
+    codeEvent({type:'analyze'});lastInput.current=input;setPhoto(input.photo);setText(input.text);setError('');setSteps([]);setDraft(null);setJobId(null);setBusy(true);setScreen('result');
+    try{const {id}=await api('/api/analyze',{...input,model:settings.model,fallback:settings.fallback});codeEvent({type:'created',id,barcode:input.barcode});setJobId(id);}catch(e){setBusy(false);setError(e.message);}
   }
   // 條碼（ADR 0013）：命中結果不走背景 job，放進「記一餐」草稿讓使用者確認克數再保存（沿用 save 與 shareFoods 規則）。
   function barcodeFound(r){lastInput.current=null;setPhoto('');setText('');setSteps([]);setError('');setDraft({...barcodeDraft(r,{day,time:nowTime(),id:crypto.randomUUID()}),via:'barcode'});setScreen('result');}
@@ -186,7 +187,7 @@ export default function App() {
   // 完成的辨識已由伺服器存成餐點：載入當天日誌、移除辨識紀錄，打開這筆餐點。
   async function showSaved(j){try{const m=await api('/api/meals/'+j.mealId);setDay(m.day);await loadJournal(m.day);await dropJob(j.id).catch(()=>{});setText('');setPhoto('');setDetail(m);setScreen('detail');setError('');notify(`${j.kind==='relookup'?'已更新':'已自動記錄'}「${m.name}」 +${fmt(m.kcal)} kcal`);}catch(e){setError(e.message);}}
   async function openJob(id){try{const j=await api('/api/jobs/'+id);lastInput.current={text:j.text||'',photo:j.photo||''};setPhoto(j.photo||'');setText(j.text||'');setError('');setDraft(null);setSteps([]);setJobId(id);setBusy(true);setScreen('result');showJob(j);}catch(e){setError(e.message);}}
-  async function retryJob(id){try{const j=await api('/api/jobs/'+id);await dropJob(id);analyze({text:j.text||'',photo:j.photo||'',barcode:jobCodes.current[id]});}catch(e){setError(e.message);}}
+  async function retryJob(id){try{const j=await api('/api/jobs/'+id);await dropJob(id);analyze({text:j.text||'',photo:j.photo||'',barcode:codes.jobs[id]});}catch(e){setError(e.message);}}
   async function cancelJob(){try{await dropJob(jobId);setBusy(false);setJobId(null);setError('已取消辨識，尚未新增紀錄。');}catch(e){setError(e.message);}}
   // 結果畫面開著且辨識中才輪詢；用不含照片的清單，順便更新首頁狀態。
   useEffect(()=>{if(screen!=='result'||!busy||!jobId)return;let stop=false;
@@ -294,12 +295,12 @@ export default function App() {
         {!!meals.length&&<button className="text-button add-manual" onClick={manualDraft}>＋ 手動記一餐</button>}
       </div>
       {candidatesShown&&<div className="candidates" role="group" aria-label="常吃、還沒記的餐點">{candidates.map(c=><button key={c.mealId} className="candidate-card" disabled={repeating} onClick={()=>repeatMeal(c.mealId,c.time)} title={c.items.map(i=>`${i.name} ${fmt(i.grams)}g`).join('、')} aria-label={`記錄 ${c.time} ${c.name} ${fmt(c.kcal)} kcal`}><time>{c.time}</time><small>{fmt(c.kcal)} kcal</small><b>{c.name}</b></button>)}</div>}
-      <form className="composer" onSubmit={e=>{e.preventDefault();analyze({text,photo:''});}}><button type="button" className="camera-button" aria-label="開啟相機" onClick={()=>{setLabelCode('');setScreen('camera');}}><span/></button><button type="button" className="album-button" onClick={()=>{setLabelCode('');album.current.click();}}>相簿</button><button type="button" className="album-button" onClick={()=>{setError('');setScreen('barcode');}}>條碼</button><input aria-label="餐點描述" value={text} onChange={e=>setText(e.target.value)} placeholder="或輸入：一碗滷肉飯"/><button className="send-button" aria-label="分析文字" disabled={!text.trim()}>↑</button></form>
+      <form className="composer" onSubmit={e=>{e.preventDefault();analyze({text,photo:''});}}><button type="button" className="camera-button" aria-label="開啟相機" onClick={()=>{codeEvent({type:'newPhoto'});setScreen('camera');}}><span/></button><button type="button" className="album-button" onClick={()=>{codeEvent({type:'newPhoto'});album.current.click();}}>相簿</button><button type="button" className="album-button" onClick={()=>{setError('');setScreen('barcode');}}>條碼</button><input aria-label="餐點描述" value={text} onChange={e=>setText(e.target.value)} placeholder="或輸入：一碗滷肉飯"/><button className="send-button" aria-label="分析文字" disabled={!text.trim()}>↑</button></form>
     </div>}
     {screen==='admin'&&<Admin api={api} onBack={goHome} onError={setError} source={source} sourceDetails={sourceDetails}/>}
-    {screen==='barcode'&&<Barcode api={api} onBack={goHome} onFound={barcodeFound} onLabel={code=>{setLabelCode(code);setError('');setScreen('camera');}} onManual={manualDraft} onAnalyze={analyzeBarcode} needModel={needModel} model={settings.model} onError={setError} aiBlocked={aiBlockedReason(status)}/>}
+    {screen==='barcode'&&<Barcode api={api} onBack={goHome} onFound={barcodeFound} onLabel={code=>{codeEvent({type:'label',code});setError('');setScreen('camera');}} onManual={manualDraft} onAnalyze={analyzeBarcode} needModel={needModel} model={settings.model} onError={setError} aiBlocked={aiBlockedReason(status)}/>}
     {screen==='camera'&&<Camera onBack={goHome} onPhoto={selectPhoto} onAlbum={()=>album.current.click()}/>}
-    {screen==='compose'&&<div className="screen">{back('這一餐的照片')}<div className="scroll page-pad"><img className="photo-preview" src={photo} alt="準備分析的餐點"/><div className="card"><label>補充份量、品牌或做法<textarea value={text} onChange={e=>setText(e.target.value)} placeholder="例如：飯大約半碗、雞腿有去皮"/></label>{labelCode&&<p className="notice">條碼 {labelCode}：照片只讀出一項營養標示時，會試著把條碼連到這個食品，下次掃描就能直接帶出（拆成多項、沒讀到標示，或這本日誌不寫入共用食物庫時不會連結）。</p>}<p className="muted tiny">照片會壓縮後送至設定的 AI 服務（OpenAI 或 Anthropic）辨識。重量與隱藏油量仍需你確認。</p><button className="primary full" onClick={()=>analyze()}>辨識這一餐</button></div><button className="outline full" onClick={()=>album.current.click()}>換一張照片</button></div></div>}
+    {screen==='compose'&&<div className="screen">{back('這一餐的照片')}<div className="scroll page-pad"><img className="photo-preview" src={photo} alt="準備分析的餐點"/><div className="card"><label>補充份量、品牌或做法<textarea value={text} onChange={e=>setText(e.target.value)} placeholder="例如：飯大約半碗、雞腿有去皮"/></label>{codes.pending&&<p className="notice">條碼 {codes.pending}：照片只讀出一項營養標示時，會試著把條碼連到這個食品，下次掃描就能直接帶出（拆成多項、沒讀到標示，或這本日誌不寫入共用食物庫時不會連結）。</p>}<p className="muted tiny">照片會壓縮後送至設定的 AI 服務（OpenAI 或 Anthropic）辨識。重量與隱藏油量仍需你確認。</p><button className="primary full" onClick={()=>analyze()}>辨識這一餐</button></div><button className="outline full" onClick={()=>album.current.click()}>換一張照片</button></div></div>}
     {screen==='result'&&<div className="screen">{back('記一餐')}<div className="scroll thread">
       {(photo||text)&&!draft?.id&&<div className="user-bubble">{photo?<img src={photo} alt="這餐照片"/>:<p>{text}</p>}</div>}
       {steps.map((s,i)=><div className="step-bubble" key={i}><small>✓ {s.label}</small><p>{s.message}</p></div>)}
