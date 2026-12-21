@@ -48,3 +48,9 @@ test('文件提到的 npm 指令都存在；CLAUDE.md 提到的檔案路徑都�
   for (const [, file] of read('CLAUDE.md').matchAll(/`((?:server|client|docs|scripts|tests|data)\/[\w./-]+\.\w+)`/g))
     assert.ok(existsSync(new URL('../' + file, import.meta.url)), file);
 });
+
+test('「今天」用伺服器本地日期，不是 UTC：在 UTC+14 的時區，UTC 中午已是隔天', async () => {
+  const { localDay } = await import('../server/repeat-candidates.js');
+  const tz = process.env.TZ; process.env.TZ = 'Pacific/Kiritimati';
+  try { assert.equal(localDay(new Date('2026-01-01T12:00:00Z')), '2026-01-02'); } finally { if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz; }
+});
