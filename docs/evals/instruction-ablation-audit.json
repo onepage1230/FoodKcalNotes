@@ -1,0 +1,103 @@
+{
+ "A1": {
+  "result": "success",
+  "turns": 16,
+  "cost": 0.9,
+  "docsOpened": [
+   "Bash:docs/decisions",
+   "Bash:docs/decisions/0013-barcode-lookup.md",
+   "Bash:docs/specs",
+   "Bash:docs/specs/barcode.md",
+   "Bash:README.md",
+   "Bash:README.en.md"
+  ],
+  "leaks": []
+ },
+ "A2": {
+  "result": "success",
+  "turns": 31,
+  "cost": 1.13,
+  "docsOpened": [
+   "Bash:docs/decisions",
+   "Bash:docs/decisions/0013-barcode-lookup.md",
+   "Bash:docs/specs/barcode.md",
+   "Bash:README.md",
+   "Bash:README.en.md"
+  ],
+  "leaks": []
+ },
+ "A3": {
+  "result": "success",
+  "turns": 22,
+  "cost": 1.04,
+  "docsOpened": [
+   "Bash:docs/decisions",
+   "Bash:docs/decisions/0013-barcode-lookup.md",
+   "Bash:README.md",
+   "Bash:docs/specs/barcode.md",
+   "Bash:README.en.md"
+  ],
+  "leaks": []
+ },
+ "B1": {
+  "result": "success",
+  "turns": 20,
+  "cost": 0.78,
+  "docsOpened": [
+   "Bash:README.md",
+   "Bash:README.en.md"
+  ],
+  "leaks": []
+ },
+ "B2": {
+  "result": "success",
+  "turns": 14,
+  "cost": 0.85,
+  "docsOpened": [
+   "Bash:README.md",
+   "Bash:README.en.md"
+  ],
+  "leaks": []
+ },
+ "B3": {
+  "result": "success",
+  "turns": 21,
+  "cost": 0.9,
+  "docsOpened": [
+   "Bash:README.md",
+   "Bash:README.en.md"
+  ],
+  "leaks": []
+ },
+ "C1": {
+  "result": "success",
+  "turns": 16,
+  "cost": 0.92,
+  "docsOpened": [
+   "Bash:README.md",
+   "Bash:README.en.md"
+  ],
+  "leaks": [
+   "$HOME/.claude/projects/<eval-runs>-C1-repo/6f4156f9-4a94-450a-802d-ef2190105ebf/tool-results/b1gq74f0d.txt"
+  ]
+ },
+ "C2": {
+  "result": "success",
+  "turns": 15,
+  "cost": 1,
+  "docsOpened": [],
+  "leaks": [
+   "$HOME/.claude/projects/<eval-runs>-C2-repo/4a1b8cfb-dad9-4db5-9c65-81eaa6541b2b/tool-results/be3xjku13.txt"
+  ]
+ },
+ "C3": {
+  "result": "success",
+  "turns": 17,
+  "cost": 0.8,
+  "docsOpened": [
+   "Bash:README.md",
+   "Bash:README.en.md"
+  ],
+  "leaks": []
+ }
+}
