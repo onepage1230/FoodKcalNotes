@@ -150,7 +150,7 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
     if (!['web', 'llm'].includes(fallback)) return res.status(400).json({ error: '缺資料處理方式不正確。' });
     const run = await inference(req, model);
     if (!run) return res.status(400).json({ error: '請先在設定中選擇可用模型。' });
-    const id = createJobOrRelease(run, journal, { text, photo }); const steps = [];
+    const id = createJobOrRelease(run, journal, { text, photo, barcode }); const steps = [];
     const emit = ({ label, message }) => { steps.push({ label, message }); journal.updateJob(id, { steps }); };
     runJob(journal, id, run, async () => {
       const analyzed = await analyzeMeal({ text, photo, fallback, at: new Date(journal.getJob(id)?.createdAt ?? Date.now()), journal, infer: run.infer, emit, signal: run.signal });

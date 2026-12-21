@@ -176,6 +176,7 @@ export function createJournal(filename, { foods: shared = null, photoLimit = 0 }
   const jobColumns = db.prepare('PRAGMA table_info(jobs)').all().map(c => c.name);
   if (!jobColumns.includes('meal_id')) db.exec("ALTER TABLE jobs ADD COLUMN meal_id TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.includes('kind')) db.exec("ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'analyze'");
+  if (!jobColumns.includes('barcode')) db.exec("ALTER TABLE jobs ADD COLUMN barcode TEXT NOT NULL DEFAULT ''"); // 改拍營養標示時帶的條碼，重試沿用
   // 背景分析在伺服器重啟時中斷，無法續跑。
   db.prepare("UPDATE jobs SET status='error', error=? WHERE status='running'").run('伺服器重新啟動，請重試。');
   // 照片上限：依存入順序（created_at）保留最新的 photoLimit 張，keep 這筆（剛保存的餐點）一定保留；有清掉才回收空間。
@@ -392,11 +393,11 @@ export function createJournal(filename, { foods: shared = null, photoLimit = 0 }
     return db.prepare('SELECT * FROM meals ORDER BY day DESC,time DESC,created_at DESC LIMIT ?').all(Math.min(Math.max(1, limit | 0), 500)).map(row => readMeal(row, false));
   }
   // 背景分析工作：每本日誌最多保留最新 20 筆。
-  const readJob = (row, withPhoto) => ({ id: row.id, kind: row.kind, status: row.status, createdAt: row.created_at, text: row.text, hasPhoto: !!row.photo,
+  const readJob = (row, withPhoto) => ({ id: row.id, kind: row.kind, status: row.status, createdAt: row.created_at, text: row.text, hasPhoto: !!row.photo, barcode: row.barcode,
     steps: JSON.parse(row.steps), error: row.error, mealId: row.meal_id, ...(row.result ? { result: JSON.parse(row.result) } : {}), ...(withPhoto ? { photo: row.photo } : {}) });
-  function createJob({ text: input, photo = '', kind = 'analyze', mealId = '' }) {
+  function createJob({ text: input, photo = '', kind = 'analyze', mealId = '', barcode = '' }) {
     const id = randomUUID();
-    db.prepare("INSERT INTO jobs(id,kind,status,created_at,text,photo,meal_id) VALUES(?,?,'running',?,?,?,?)").run(id, kind, new Date().toISOString(), input, photo, mealId);
+    db.prepare("INSERT INTO jobs(id,kind,status,created_at,text,photo,meal_id,barcode) VALUES(?,?,'running',?,?,?,?,?)").run(id, kind, new Date().toISOString(), input, photo, mealId, barcode);
     db.prepare('DELETE FROM jobs WHERE id NOT IN (SELECT id FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT 20)').run();
     return id;
   }
