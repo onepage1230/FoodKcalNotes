@@ -1,22 +1,38 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { safeUrl } from './journal.js';
 
-// 可選的 Claude 模型；預設 Haiku 5.5（最便宜，辨識與查詢已足夠）。
-export const CLAUDE_MODELS = [
-  { slug: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
-  { slug: 'claude-sonnet-5-5', display_name: 'Claude Sonnet 5.5' },
-  { slug: 'claude-haiku-5-5', display_name: 'Claude Haiku 5.5' },
+// Claude 模型清單由 Models API 動態取得（listClaudeModels）；這份種子只在沒有金鑰或取不到清單時使用，旗標與 API 回報的一致。
+// dynamicSearch：可用動態過濾版 web_search_20260209；fallback：支援伺服器端拒絕備援（fallbacks）。
+export const SEED_CLAUDE_MODELS = [
+  { slug: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', line: 'opus', dynamicSearch: true, fallback: true },
+  { slug: 'claude-sonnet-5-5', display_name: 'Claude Sonnet 5.5', line: 'sonnet', dynamicSearch: true, fallback: true },
+  { slug: 'claude-haiku-5-5', display_name: 'Claude Haiku 5.5', line: 'haiku', dynamicSearch: false, fallback: false },
 ];
+// 沒有保存模型時的預設：偏好 Haiku 5.5（最便宜，辨識與查詢已足夠）；清單沒有它就用最新的 Haiku，再沒有就用清單最後一個。
 export const DEFAULT_CLAUDE_MODEL = 'claude-haiku-5-5';
-// 安全分類器拒絕時由 API 端改用建議模型重跑（Haiku 沒有伺服器端 fallback）。
-const REFUSAL_FALLBACK = new Set(['claude-opus-5-5', 'claude-sonnet-5-5']);
-// 動態過濾版 web_search_20260209 只支援 Opus／Sonnet；Haiku 5.5 用基本版。
-export const webSearchTool = model => ({ type: REFUSAL_FALLBACK.has(model) ? 'web_search_20260209' : 'web_search_20250305', name: 'web_search' });
+export const defaultClaudeModel = list => (list.find(m => m.slug === DEFAULT_CLAUDE_MODEL) || list.find(m => m.line === 'haiku') || list.at(-1))?.slug || DEFAULT_CLAUDE_MODEL;
+const FALLBACK_BETA = 'server-side-fallback-2026-07-01';
+const ok = c => c?.supported === true;
+// 本程式每次呼叫都需要：結構化輸出、影像輸入、web_search、adaptive thinking、effort medium；缺一項的模型不列出。
+const usable = m => { const c = m.capabilities; return m.lifecycle === 'active' && !!c && ok(c.structured_outputs) && ok(c.image_input)
+  && ok(c.server_tools?.web_search) && ok(c.thinking?.types?.adaptive) && ok(c.effort?.medium); };
+// 帶 server-side-fallback beta 才會回傳 allowed_fallback_models；空清單代表不支援 fallbacks（例如 Haiku 5.5）。
+// capabilities.code_execution 代表模型能讓程式碼呼叫其他工具，也就是 web search 的動態過濾。
+export async function listClaudeModels(client) {
+  const list = [];
+  for await (const m of client.beta.models.list({ limit: 1000, betas: [FALLBACK_BETA] }, { timeout: 15000, maxRetries: 0 })) // 最多等 15 秒，不重試
+    if (usable(m)) list.push({ slug: m.id, display_name: m.display_name || m.id, line: m.line || null,
+      dynamicSearch: ok(m.capabilities.code_execution), fallback: (m.allowed_fallback_models || []).length > 0 });
+  return list;
+}
+const seedFeatures = model => SEED_CLAUDE_MODELS.find(m => m.slug === model) || {};
+export const webSearchTool = dynamic => ({ type: dynamic ? 'web_search_20260209' : 'web_search_20250305', name: 'web_search' });
 
 export const createClaudeClient = apiKey => new Anthropic({ apiKey, maxRetries: 1 });
 
 // 把 Responses 風格的 infer body 轉成 Messages API；回傳 { text, citations, searched }，與 ChatGPT 路徑相同。
-export function claudeInfer(client, model) {
+// features 來自模型清單（dynamicSearch、fallback）；未知模型兩者皆關，用最保守的參數。
+export function claudeInfer(client, model, { dynamicSearch = false, fallback = false } = seedFeatures(model)) {
   return async ({ instructions, input, tools, tool_choice, schema }, signal) => {
     const search = (tools || []).some(t => t.type === 'web_search');
     // Opus 5.5 不接受強制 tool_choice，改在系統提示要求搜尋。
@@ -24,8 +40,8 @@ export function claudeInfer(client, model) {
     const messages = input.map(m => ({ role: m.role, content: typeof m.content === 'string' ? m.content : m.content.map(part) }));
     const params = { model, max_tokens: 16000, system, thinking: { type: 'adaptive' },
       output_config: { effort: 'medium', ...(schema && { format: { type: 'json_schema', schema: schema.schema } }) },
-      ...(search && { tools: [webSearchTool(model)] }),
-      ...(REFUSAL_FALLBACK.has(model) && { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' }) };
+      ...(search && { tools: [webSearchTool(dynamicSearch)] }),
+      ...(fallback && { betas: [FALLBACK_BETA], fallbacks: 'default' }) };
     const blocks = [];
     for (;;) {
       let response;

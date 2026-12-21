@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { claudeInfer, validateClaudeKey } from '../server/claude.js';
+import { claudeInfer, validateClaudeKey, listClaudeModels, defaultClaudeModel } from '../server/claude.js';
+import { modelInfo } from './helpers/claude-models.js';
 import { analyzeMeal, lookupItem, RECOGNITION_SCHEMA, ESTIMATE_SCHEMA } from '../server/food-analysis.js';
 import { fallbackWorthy } from '../server/food-routes.js';
 import { createJournal } from '../server/journal.js';
@@ -87,6 +88,35 @@ test('Claude：web search 依模型選版本；Opus／Sonnet 帶 fallbacks，Hai
     assert.deepEqual(params.betas, fallback ? ['server-side-fallback-2026-07-01'] : undefined, model);
     assert.deepEqual(params.thinking, { type: 'adaptive' }); assert.equal(params.output_config.effort, 'medium');
   }
+});
+
+test('Claude 模型清單：只列出本程式需要的能力都具備的 active 模型；旗標取自 capabilities 與 allowed_fallback_models', async () => {
+  let params, options;
+  const catalog = [modelInfo('claude-opus-6', { line: 'opus' }), modelInfo('claude-haiku-5-5', { line: 'haiku', dynamicSearch: false, fallbacks: [] }),
+    modelInfo('claude-sonnet-5-5', { line: 'sonnet', fallbacks: null }), modelInfo('claude-old', { lifecycle: 'deprecated' }), { ...modelInfo('claude-bare'), capabilities: null },
+    ...['structured_outputs', 'image_input'].map(k => modelInfo(`claude-no-${k}`, { missing: c => { c[k].supported = false; } })),
+    modelInfo('claude-no-search', { missing: c => { c.server_tools.web_search.supported = false; } }),
+    modelInfo('claude-no-adaptive', { missing: c => { c.thinking.types.adaptive.supported = false; } }),
+    modelInfo('claude-no-medium', { missing: c => { c.effort.medium.supported = false; } })];
+  const fake = { beta: { models: { list: async function* (p, o) { params = p; options = o; yield* catalog; } } } };
+  const list = await listClaudeModels(fake);
+  assert.deepEqual(params.betas, ['server-side-fallback-2026-07-01']); assert.equal(options.timeout, 15000); assert.equal(options.maxRetries, 0);
+  assert.deepEqual(list, [
+    { slug: 'claude-opus-6', display_name: 'claude-opus-6 名稱', line: 'opus', dynamicSearch: true, fallback: true },
+    { slug: 'claude-haiku-5-5', display_name: 'claude-haiku-5-5 名稱', line: 'haiku', dynamicSearch: false, fallback: false },
+    { slug: 'claude-sonnet-5-5', display_name: 'claude-sonnet-5-5 名稱', line: 'sonnet', dynamicSearch: true, fallback: false }]);
+  assert.equal(defaultClaudeModel(list), 'claude-haiku-5-5');
+  assert.equal(defaultClaudeModel([{ slug: 'claude-opus-6' }, { slug: 'claude-haiku-6', line: 'haiku' }]), 'claude-haiku-6');
+  assert.equal(defaultClaudeModel([{ slug: 'claude-opus-6' }, { slug: 'claude-sonnet-6' }]), 'claude-sonnet-6');
+});
+
+test('Claude：未知模型沒有能力旗標時用基本版 web search、不帶 fallbacks；傳入旗標時照旗標', async () => {
+  const body = { instructions: 'x', input: [{ role: 'user', content: 'y' }], tools: [{ type: 'web_search' }] };
+  const reply = () => client([{ stop_reason: 'end_turn', content: [{ type: 'text', text: '{}' }] }]);
+  const plain = reply(); await claudeInfer(plain, 'claude-new')(body);
+  assert.deepEqual(plain.calls[0].params.tools, [{ type: 'web_search_20250305', name: 'web_search' }]); assert.equal('fallbacks' in plain.calls[0].params, false);
+  const rich = reply(); await claudeInfer(rich, 'claude-new', { dynamicSearch: true, fallback: true })(body);
+  assert.deepEqual(rich.calls[0].params.tools, [{ type: 'web_search_20260209', name: 'web_search' }]); assert.equal(rich.calls[0].params.fallbacks, 'default');
 });
 
 test('validateClaudeKey：以所選模型 countTokens 驗證；401/403 無效、未綁定工作區另行說明、其他為無法驗證；錯誤不含金鑰', async () => {

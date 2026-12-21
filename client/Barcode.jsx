@@ -57,9 +57,9 @@ export default function Barcode({ api, onBack, onFound, onLabel, onManual, onAna
   return <div className="screen">{bar}<div className="scroll page-pad">
     {step.kind === 'loading' && <p className="working"><span className="dots">•••</span> 查詢條碼中</p>}
     {step.kind === 'unavailable' && <div className="card"><h2>暫時無法查詢</h2><p className="muted">{step.message || '條碼資料庫暫時無法使用，請稍後再試。'}</p>
-      <button className="primary full" onClick={()=>lookup(code)}>重試</button><button className="outline full" onClick={onLabel}>拍營養標示</button><button className="outline full" onClick={onManual}>手動新增</button>{again}</div>}
+      <button className="primary full" onClick={()=>lookup(code)}>重試</button><button className="outline full" onClick={()=>onLabel(code)}>拍營養標示</button><button className="outline full" onClick={onManual}>手動新增</button>{again}</div>}
     {(step.kind === 'missing' || step.kind === 'ai') && <div className="card"><h2>資料庫沒有這個條碼</h2><p className="muted tiny">本機食物庫與條碼資料庫（Open Food Facts）都查不到。</p>
-      <button className="primary full" onClick={onLabel}>拍營養標示</button><button className="outline full" onClick={onManual}>手動新增</button>
+      <button className="primary full" onClick={()=>onLabel(code)}>拍營養標示</button><button className="outline full" onClick={onManual}>手動新增</button>
       <button className="outline full" disabled={step.kind === 'ai' || !!aiBlocked} onClick={()=>askAi(code)}>{step.kind === 'ai' ? 'AI 查詢中…' : '用 AI 上網查這個條碼'}</button>
       {aiBlocked && <p className="notice">{aiBlocked}</p>}
       <p className="muted tiny">AI 只找出可能的商品名稱，請對照手上的包裝確認；營養數字之後照一般文字分析查詢。找品名與查熱量各使用一次 AI 額度。</p>{again}</div>}
@@ -68,6 +68,6 @@ export default function Barcode({ api, onBack, onFound, onLabel, onManual, onAna
         : <p className="notice">AI 沒有找到可靠的商品名稱，可以自己輸入包裝上的品名，或改拍營養標示。</p>}
       <label>品名（可修改，請對照包裝）<input aria-label="商品名稱" value={name} onChange={e=>setName(e.target.value)} placeholder="例如：可口可樂 330ml 鋁罐"/></label>
       <button className="primary full" disabled={!name.trim() || step.kind === 'analyzing'} onClick={()=>analyze(code)}>{step.kind === 'analyzing' ? '查詢熱量中…' : '用這個品名查熱量'}</button>
-      <button className="outline full" onClick={onLabel}>改拍營養標示</button>{again}</div>}
+      <button className="outline full" onClick={()=>onLabel(code)}>改拍營養標示</button>{again}</div>}
   </div></div>;
 }

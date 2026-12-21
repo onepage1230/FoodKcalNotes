@@ -159,7 +159,7 @@ footer { color: var(--muted); font-size: .82rem; }
         <li>依 OpenAI「Sign in with ChatGPT」開源 app 流程：<code>client_id=dynamic_agent_client</code> 動態註冊，每台機器一個隨機 <code>ext_agent_host_id</code>；PKCE（S256）＋OIDC（issuer、audience、nonce）驗證；回程網址 <code>http://127.0.0.1:&lt;PORT&gt;/auth/callback</code>；沒有 client secret。</li>
         <li>需要 <code>chatgpt.tokens.use.direct</code> scope；呼叫 Responses API 時一律 <code>store:false</code>、<code>stream:true</code>，以 SSE 串流組回結果。</li>
         <li>token 到期前 30 秒自動 refresh，同一帳號同時只跑一次；<code>invalid_grant</code> 時清掉 token 要求重新授權；登出時嘗試撤銷 refresh token。</li>
-        <li>模型清單只開放 GPT 主版本小於 6 的模型，名稱以 <code>-sol</code> 結尾者排第一當預設。</li>
+        <li>模型清單開放所有 <code>gpt-</code> 加數字開頭的模型（不限主版本），名稱以 <code>-sol</code> 結尾者排第一當預設。</li>
       </ul>
     </div>
   </div>
@@ -392,7 +392,7 @@ TDEE = BMR × 活動係數（1.2／1.375／1.55／1.725）
       <text class="s" x="264" y="102">Responses API＋web_search</text>
       <rect class="ext" x="540" y="40" width="230" height="70" rx="8"/>
       <text class="t" x="554" y="64">② Claude API</text>
-      <text class="s" x="554" y="84">已存 key；Haiku／Sonnet／Opus 5.5</text>
+      <text class="s" x="554" y="84">已存 key；模型清單取自 Models API</text>
       <text class="s" x="554" y="102">Messages API＋web_search</text>
       <rect class="acc" x="820" y="40" width="120" height="70" rx="8"/>
       <text class="t" x="834" y="66">結果</text><text class="s" x="834" y="88">備註加註實際</text><text class="s" x="834" y="104">處理的服務與模型</text>
@@ -430,7 +430,7 @@ TDEE = BMR × 活動係數（1.2／1.375／1.55／1.725）
       <h3>服務順序與備援</h3>
       <ul>
         <li>設定存在 <code>credentials.json</code> 的 <code>providers</code>：預設 ChatGPT 啟用、Claude 停用；可上移／下移與個別啟用。每次呼叫只用「啟用且可用」的服務，排第一的是主要服務。</li>
-        <li>ChatGPT 的模型來自日誌的 <code>settings.model</code>；模型不在清單或取得清單失敗時略過 ChatGPT。Claude 的模型存在 provider 設定，預設 Haiku 5.5；Opus／Sonnet 啟用伺服器端拒絕備援，Haiku 用基本版 web_search。</li>
+        <li>ChatGPT 的模型來自日誌的 <code>settings.model</code>；模型不在清單或取得清單失敗時略過 ChatGPT。Claude 的模型清單由 Models API 依金鑰取得（10 分鐘後背景更新，失敗沿用上一份；從未取得時用種子清單），模型存在 provider 設定，未選時預設 Haiku；web_search 版本與伺服器端拒絕備援依模型回報的能力決定（ADR 0014）。</li>
         <li>400 也會換服務，因為各家接受的要求格式不同；錯誤訊息只保留中文提示，Claude 的錯誤原文最多 200 字且遮蔽像金鑰的字串。</li>
         <li>每個品項的備註都加上實際處理的服務與模型「（由 ○○ 處理）」，不論主要或備援；已有舊標註時先移除再加，不重複。</li>
       </ul>

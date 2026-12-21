@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { generateKeyPair, SignJWT } from 'jose';
 import { createApp, allowedModel, contentSecurityPolicy } from '../server/app.js';
+import { modelInfo } from './helpers/claude-models.js';
 import { verifyIdentity, ISSUER } from '../server/oauth.js';
 import { readSSE } from '../server/sse.js';
 import { createJournal } from '../server/journal.js';
@@ -35,6 +36,7 @@ async function fixture(t, extra = {}) {
       { slug: 'gpt-5.6-luna', display_name: 'GPT-5.6-Luna', visibility: 'list' },
       { slug: 'gpt-5.6-terra', display_name: 'Test model', visibility: 'list' },
       { slug: 'gpt-6-astra', display_name: 'GPT-6-Astra', visibility: 'list' },
+      { slug: 'o3-mini', display_name: 'o3-mini', visibility: 'list' },
       { slug: 'hidden', visibility: 'hidden' }] });
     const body = JSON.parse(options.body); calls.responses.push(body);
     if (calls.status) return Response.json({ error: { code: 'usage_limit_reached' } }, { status: calls.status });
@@ -136,7 +138,7 @@ test('同時要求只 refresh 一次，保存旋轉 token 並隱藏模型', asyn
   const f = await fixture(t);
   const results = await Promise.all([f.request('/api/models'), f.request('/api/models')]);
   assert.equal(f.calls.refresh, 1); assert.equal(f.account.refresh_token, 'rotated');
-  assert.deepEqual((await results[0].json()).models.map(m => m.slug), ['gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.6-terra']);
+  assert.deepEqual((await results[0].json()).models.map(m => m.slug), ['gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.6-terra', 'gpt-6-astra']);
   const status = await (await f.request('/api/status')).text();
   assert.equal(status.includes('new-test-token'), false);
   assert.equal(status.includes('rotated'), false);
@@ -350,7 +352,7 @@ test('單項 AI 估算：名稱跑完整分析，拆成多項並各自估份量'
   const f = await fixture(t); f.journal.putFood({name:'測試飯',kcalPer100g:130,source:'manual',proteinPer100g:2.7,fatPer100g:0.3,carbsPer100g:28,sugarPer100g:0,sodiumMgPer100g:1});
   const estimate = body => f.request('/api/estimate', {model:'gpt-5.6-terra',fallback:'llm',...body});
   assert.equal((await estimate({name:''})).status,400);
-  assert.equal((await estimate({name:'測試飯',model:'gpt-6-astra'})).status,400);
+  assert.equal((await estimate({name:'測試飯',model:'o3-mini'})).status,400);
   const replies = [JSON.stringify({name:'測試套餐',items:[{name:'測試飯',grams:300},{name:'蘋果派',grams:80}]}),
     JSON.stringify({kcalPer100g:250,sourceUrl:'',sourceTitle:'',notes:'測試估算'})];
   Object.defineProperty(f.calls,'reply',{get:()=>replies.shift()});
@@ -390,7 +392,7 @@ test('背景重新查詢：只查這一項並改寫已存餐點，保留重量�
   const post = (body, extra) => f.request('/api/jobs/relookup', { model: 'gpt-5.6-terra', fallback: 'llm', mealId: meal.id, itemId: 'x1', name: '滷排骨', ...body }, extra);
   assert.equal((await post({ mealId: 'nope' })).status, 404); assert.equal((await post({ itemId: 'nope' })).status, 404);
   assert.equal((await post({}, friend)).status, 404); assert.equal((await post({ name: '' })).status, 400);
-  assert.equal((await post({ model: 'gpt-6-astra' })).status, 400);
+  assert.equal((await post({ model: 'o3-mini' })).status, 400);
   const hit = await relookup({ name: '滷排骨' });
   assert.equal(f.calls.responses.length, 1); // 本機命中只剩補估營養素那一次呼叫（預設回覆沒有可用內容）
   assert.deepEqual([hit.status, hit.kind, hit.text, hit.mealId, hit.result.item.id], ['done', 'relookup', '滷排骨', meal.id, 'x1']);
@@ -505,11 +507,12 @@ test('Origin null 登入表單必須有正確 Cookie 與 CSRF，正常表單成�
   assert.match(response.headers.get('location'), /^https:\/\/auth.openai.com/);
   assert.equal((await f.request('/api/status', null, headers)).status, 403);
 });
-test('只開放 GPT 主版本 < 6 的模型', async t => {
-  for (const slug of ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5']) assert.equal(allowedModel(slug), true, slug);
-  for (const slug of ['gpt-6-astra', 'gpt-6', 'gpt-6.1-sol', 'gpt-7', 'o3', '']) assert.equal(allowedModel(slug), false, slug);
+test('ChatGPT 模型清單：GPT 系列不限主版本，其他系列不列出', async t => {
+  for (const slug of ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.5', 'gpt-6-astra', 'gpt-6', 'gpt-6.1-sol', 'gpt-7']) assert.equal(allowedModel(slug), true, slug);
+  for (const slug of ['o3', 'o3-mini', 'gpt-', 'chatgpt-4o', '']) assert.equal(allowedModel(slug), false, slug);
   const f = await fixture(t);
-  assert.equal((await f.request('/api/analyze', { model: 'gpt-6-astra', text: '飯' })).status, 400);
+  assert.equal((await f.request('/api/analyze', { model: 'o3-mini', text: '飯' })).status, 400);
+  await f.analyze({ model: 'gpt-6-astra', text: '飯' }); assert.equal(f.calls.responses.at(-1).model, 'gpt-6-astra');
 });
 test('Tailscale 遠端：每人獨立日誌，不能管理登入', async t => {
   const f = await fixture(t);
@@ -580,11 +583,11 @@ test('食物庫在 app 內唯讀：沒有新增、匯入路由，朋友讀到共
 
 // Claude 模擬用戶端：記錄每次 Messages 參數，依 claude.reply 回覆（預設回辨識 JSON）。
 function claudeMock() {
-  const claude = { calls: [], keys: [], validated: [] };
+  const claude = { calls: [], keys: [], validated: [], listed: 0 }; // catalog：Models API 回傳的模型；未設定時清單查詢失敗（改用種子清單）
   // messages.countTokens 模擬金鑰驗證：claude.keyError 設定時丟出（401／網路錯誤等）。
   claude.factory = key => { claude.keys.push(key); return { messages: { countTokens: async params => {
     claude.validated.push(key); claude.validatedModel = params.model; if (claude.keyError) throw claude.keyError; return { input_tokens: 8 };
-  } }, beta: { messages: { create: async params => {
+  } }, beta: { models: { list: async function* () { claude.listed++; if (claude.listGate) await claude.listGate; if (!claude.catalog) throw new Error('沒有模型清單'); yield* claude.catalog; } }, messages: { create: async params => {
     claude.calls.push(params); if (claude.gate) await claude.gate; // gate：測試可讓呼叫暫停，模擬進行中的分析
     if (claude.error) throw claude.error;
     const text = claude.reply ? claude.reply(params) : JSON.stringify({ name: 'Claude餐', items: [{ name: '測試飯', grams: 100 }] });
@@ -649,6 +652,85 @@ test('AI 服務設定：預設 ChatGPT 優先、Claude 停用；保存順序與�
     assert.equal((await providers(f, bad)).status, 400);
   assert.equal((await f.request('/api/providers', null, remoteHeaders)).status, 403);
   assert.equal((await f.request('/api/providers', { providers: [] }, remoteHeaders)).status, 403);
+});
+
+test('Claude 模型清單：依金鑰動態取得並快取；可選新模型並照能力帶參數；已淘汰的保存模型保留不換；查詢失敗用種子清單', async t => {
+  const clock = { at: Date.parse('2026-12-01T00:00:00Z') };
+  const claude = claudeMock(); const f = await fixture(t, { anthropicFactory: claude.factory, now: () => new Date(clock.at) });
+  f.journal.putFood({ name: '測試飯', kcalPer100g: 130, source: 'manual' });
+  claude.catalog = [modelInfo('claude-opus-6', { line: 'opus' }), modelInfo('claude-haiku-6', { line: 'haiku', dynamicSearch: false, fallbacks: [] })];
+  const key = 'sk-ant-test-fake-0000';
+  // 第一次設定金鑰：畫面送來的是種子清單的模型（新金鑰的清單沒有它），改存新金鑰的預設，不擋保存。
+  assert.equal((await (await providers(f)).json()).providers[1].model, 'claude-haiku-5-5');
+  const first = await providers(f, { providers: [{ id: 'claude', enabled: true, model: 'claude-haiku-5-5' }, { id: 'chatgpt', enabled: false }], claudeApiKey: key });
+  assert.equal(first.status, 200); assert.equal(f.store.data.providers[0].model, '');
+  const saved = await (await providers(f)).json();
+  assert.deepEqual(saved.providers[0].models, [{ slug: 'claude-opus-6', display_name: 'claude-opus-6 名稱' }, { slug: 'claude-haiku-6', display_name: 'claude-haiku-6 名稱' }]);
+  assert.equal(saved.providers[0].model, 'claude-haiku-6'); assert.equal(claude.validatedModel, 'claude-haiku-6'); // 沒選過模型：清單中的 Haiku
+  assert.equal((await providers(f, { providers: [{ id: 'claude', enabled: true, model: 'claude-opus-5-5' }] })).status, 400); // 不在這把金鑰的清單
+  await providers(f, { providers: [{ id: 'claude', enabled: true, model: 'claude-opus-6' }] });
+  const job = await f.analyze({ model: '', text: '飯' });
+  assert.deepEqual(job.result.servedBy, { provider: 'claude', model: 'claude-opus-6' }); assert.match(job.result.items[0].notes, /（由 claude-opus-6 名稱 處理）$/);
+  assert.equal(claude.calls.at(-1).fallbacks, 'default');
+  const listed = claude.listed; await f.analyze({ model: '', text: '飯' }); await providers(f); assert.equal(claude.listed, listed); // 快取
+  // 快取過期後在背景更新；更新失敗時沿用上一份清單，模型不會被標成已不在清單。
+  clock.at += 11 * 60000; claude.catalog = null;
+  const stale = (await (await providers(f)).json()).providers.find(p => p.id === 'claude');
+  assert.equal(claude.listed, listed + 1); assert.deepEqual(stale.models.map(m => m.slug), ['claude-opus-6', 'claude-haiku-6']);
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual((await (await providers(f)).json()).providers.find(p => p.id === 'claude').models.map(m => m.slug), ['claude-opus-6', 'claude-haiku-6']);
+  claude.catalog = [modelInfo('claude-opus-6', { line: 'opus' }), modelInfo('claude-haiku-6', { line: 'haiku', dynamicSearch: false, fallbacks: [] })];
+  // 保存的模型從清單消失：保留原模型、標示已不在清單、旗標全關；只改啟用與順序仍可保存。
+  f.store.data.providers.find(p => p.id === 'claude').model = 'claude-retired';
+  const view = (await (await providers(f)).json()).providers.find(p => p.id === 'claude');
+  assert.equal(view.model, 'claude-retired'); assert.equal(view.models.at(-1).display_name, 'claude-retired（已不在可用清單）');
+  assert.equal((await providers(f, { providers: [{ id: 'claude', enabled: true, model: 'claude-retired' }, { id: 'chatgpt', enabled: true }] })).status, 200);
+  await f.analyze({ model: '', text: '飯' });
+  assert.equal(claude.calls.at(-1).model, 'claude-retired'); assert.equal('fallbacks' in claude.calls.at(-1), false);
+  // 換金鑰後重新查詢清單；查詢失敗時改用種子清單（Opus／Sonnet／Haiku 5.5）。
+  claude.catalog = null;
+  const seeded = (await (await providers(f, { providers: [{ id: 'claude', enabled: true, model: 'claude-sonnet-5-5' }], claudeApiKey: 'sk-ant-test-fake-1111' })).json()).providers.find(p => p.id === 'claude');
+  assert.deepEqual(seeded.models.map(m => m.slug), ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']); assert.equal(seeded.model, 'claude-sonnet-5-5');
+});
+
+test('Claude 設定（code review 回歸）：刪除金鑰與切換啟用不被動態預設擋下或固定；並行要求不還原已刪除的金鑰；已淘汰模型 404 換服務；首次查詢失敗後不再阻塞', async t => {
+  const haiku6 = () => [modelInfo('claude-opus-6', { line: 'opus' }), modelInfo('claude-haiku-6', { line: 'haiku', dynamicSearch: false, fallbacks: [] })];
+  const claudeProvider = f => f.store.data.providers.find(p => p.id === 'claude');
+  const clock = { at: Date.parse('2026-12-01T00:00:00Z') };
+  const claude = claudeMock(); const f = await fixture(t, { anthropicFactory: claude.factory, now: () => new Date(clock.at) });
+  f.journal.putFood({ name: '測試飯', kcalPer100g: 130, source: 'manual' });
+  claude.catalog = haiku6(); const key = 'sk-ant-test-fake-0000';
+  await providers(f, { providers: [{ id: 'claude', enabled: true }, { id: 'chatgpt', enabled: true }], claudeApiKey: key });
+  // 畫面送回顯示中的預設（claude-haiku-6）：切換啟用不會把預設固定下來，刪除金鑰也不會 400。
+  const shown = (await (await providers(f)).json()).providers[0].model; assert.equal(shown, 'claude-haiku-6');
+  assert.equal((await providers(f, { providers: [{ id: 'claude', enabled: false, model: shown }, { id: 'chatgpt', enabled: true }] })).status, 200);
+  assert.equal(claudeProvider(f).model, '');
+  const listed = claude.listed;
+  assert.equal((await providers(f, { providers: [{ id: 'claude', enabled: true, model: shown }, { id: 'chatgpt', enabled: true }], claudeApiKey: '' })).status, 200);
+  assert.equal(claudeProvider(f).apiKey, ''); assert.equal(claudeProvider(f).model, '');
+  // 刪除後重新加入同一把金鑰：快取已清，重新查詢清單。
+  await providers(f, { providers: [{ id: 'claude', enabled: true }, { id: 'chatgpt', enabled: true }], claudeApiKey: key });
+  assert.ok(claude.listed > listed);
+  // 並行：只改順序的要求在等模型清單（這把金鑰的第一次查詢）時，金鑰被另一個要求刪除；前者完成後不可把金鑰寫回。
+  let open; claude.listGate = new Promise(r => { open = r; }); claudeProvider(f).apiKey = 'sk-ant-test-fake-9999';
+  const slow = providers(f, { providers: [{ id: 'chatgpt', enabled: true }, { id: 'claude', enabled: true }] });
+  await new Promise(r => setImmediate(r)); claudeProvider(f).apiKey = ''; open(); claude.listGate = null;
+  assert.equal((await slow).status, 200); assert.equal(claudeProvider(f).apiKey, ''); assert.equal(f.store.data.providers[0].id, 'chatgpt');
+  // 保存的模型已不在清單，Claude 第一順位回 404：換 ChatGPT；清單內的模型回 404 照舊不換。
+  claude.catalog = haiku6();
+  await providers(f, { providers: [{ id: 'claude', enabled: true }, { id: 'chatgpt', enabled: true }], claudeApiKey: 'sk-ant-test-fake-2222' });
+  claudeProvider(f).model = 'claude-retired'; claude.error = Object.assign(new Error('not found'), { status: 404 });
+  const moved = await f.analyze({ model: 'gpt-5.6-terra', text: '飯' });
+  assert.equal(moved.status, 'done'); assert.equal(moved.result.servedBy.provider, 'chatgpt');
+  claudeProvider(f).model = 'claude-opus-6';
+  const stopped = await f.analyze({ model: 'gpt-5.6-terra', text: '飯' });
+  assert.equal(stopped.status, 'error'); assert.match(stopped.error, /HTTP 404/); claude.error = null;
+  // 首次查詢失敗後，背景重試期間直接用種子清單，不等待（清單查詢卡住也能回應）。
+  claude.catalog = null;
+  await providers(f, { providers: [{ id: 'claude', enabled: true }, { id: 'chatgpt', enabled: true }], claudeApiKey: 'sk-ant-test-fake-3333' });
+  clock.at += 2 * 60000; claude.listGate = new Promise(() => {});
+  const seeded = (await (await providers(f)).json()).providers.find(p => p.id === 'claude');
+  assert.deepEqual(seeded.models.slice(0, 3).map(m => m.slug), ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']);
 });
 
 test('providersReady：只有 Claude 金鑰也能分析；請求的空 model 不影響 Claude', async t => {
@@ -1397,6 +1479,41 @@ test('條碼保存：條碼補進去的營養素，之後有出處（label／web
   assert.deepEqual([food.proteinPer100g, food.fatPer100g, food.carbsPer100g], [2, 3, 11]); assert.deepEqual(food.barcodeFilled, []);
   await f.request('/api/meals', barcodeMeal({ proteinPer100g: 9 })); // 已是 label 的值，條碼不覆蓋
   assert.equal(f.journal.foods()[0].proteinPer100g, 2);
+});
+test('條碼查不到改拍營養標示：只讀出一項標示時自動存檔附條碼（同名既有食物補上條碼）；多項、非標示、朋友日誌不附；條碼格式錯誤 400', async t => {
+  const f = await fixture(t, { barcodeFetcher: offFetcher() });
+  const item = (name, labelKcalPer100g) => ({ name, aliases: [], grams: 330, confidence: 'high', portionBasis: 'reference', portionNote: '', labelKcalPer100g, labelSugarPer100g: 10 });
+  const reply = (...items) => { f.calls.reply = body => Array.isArray(body.input[0].content) ? JSON.stringify({ name: '飲料', note: '', items }) : JSON.stringify({ kcalPer100g: 50, sourceUrl: '', sourceTitle: '', notes: '' }); };
+  const photo = 'data:image/jpeg;base64,AAAA';
+  for (const barcode of ['12ab', 4710088000011, [BARCODE]]) assert.equal((await f.request('/api/analyze', { model: 'gpt-5.6-terra', photo, barcode })).status, 400);
+  // 使用者目前的狀態：之前拍標示存進庫的食物沒有條碼；這次帶著條碼拍，同名食物補上條碼，下次掃描直接命中本機庫。
+  f.journal.putFood({ name: '標示汽水', kcalPer100g: 42, source: 'label' });
+  reply(item('標示汽水', 42));
+  const job = await f.analyze({ model: 'gpt-5.6-terra', photo, barcode: BARCODE });
+  assert.equal(job.status, 'done'); assert.equal(job.result.items[0].barcode, BARCODE);
+  assert.equal(f.journal.findByBarcode(BARCODE).name, '標示汽水'); assert.equal(f.journal.foods().length, 1);
+  const hit = await (await f.request(`/api/barcode/${BARCODE}`)).json(); assert.equal(hit.found, true); assert.equal(hit.item.name, '標示汽水');
+  // 拆成多項、或熱量不是來自標示：不知道哪項是這個商品，不附條碼。
+  const other = '4710088000028';
+  reply(item('標示餅乾', 450), item('標示牛奶', 60));
+  assert.equal((await f.analyze({ model: 'gpt-5.6-terra', photo, barcode: other })).status, 'done'); assert.equal(f.journal.findByBarcode(other), null);
+  reply(item('沒標示的麵包', null));
+  const plain = await f.analyze({ model: 'gpt-5.6-terra', photo, barcode: other, fallback: 'web' });
+  assert.equal(plain.status, 'done'); assert.equal(plain.result.items[0].barcode, undefined); assert.equal(f.journal.findByBarcode(other), null);
+  // 照片沒讀到標示、只是名稱命中本機庫裡來源為 label 的食物：不是這次讀到的標示，不附。
+  f.journal.putFood({ name: '舊標示果汁', kcalPer100g: 45, source: 'label' });
+  reply(item('舊標示果汁', null));
+  const matched = await f.analyze({ model: 'gpt-5.6-terra', photo, barcode: other });
+  assert.equal(matched.result.items[0].matched, true); assert.equal(matched.result.items[0].barcode, ''); assert.equal(f.journal.findByBarcode(other), null);
+  // 沒有照片（只有文字）時，即使模型回了標示熱量也不附條碼。
+  reply(item('文字標示茶', 30));
+  const typed = await f.analyze({ model: 'gpt-5.6-terra', text: '一瓶茶，標示每100ml 30大卡', barcode: other });
+  assert.equal(typed.result.items[0].source, 'label'); assert.equal(typed.result.items[0].barcode, undefined); assert.equal(f.journal.findByBarcode(other), null);
+  // 朋友日誌（FRIENDS_CACHE 預設關閉）：餐點照存，共用食物庫不寫入。
+  const shared = await fixture(t, { barcodeFetcher: offFetcher(), chatgptShared: true });
+  shared.calls.reply = () => JSON.stringify({ name: '飲料', note: '', items: [item('朋友汽水', 40)] });
+  assert.equal((await shared.analyze({ model: 'gpt-5.6-terra', photo, barcode: BARCODE }, barcodeFriend)).status, 'done');
+  assert.equal(shared.journal.findByBarcode(BARCODE), null); assert.deepEqual(shared.journal.foods(), []);
 });
 test('食物 barcodeFilled：只保留有值的營養素欄位；packageGrams／servingGrams 超出 0～5000 或非數字為 null', () => {
   const db = createJournal(':memory:');

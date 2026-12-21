@@ -18,6 +18,7 @@ export async function retryOnTimeout(call, signal, ms = 150000) {
 // 回傳內容的 JSON 格式錯誤、Claude 拒絕、中止不換。
 export function fallbackWorthy(error) {
   if (error?.name === 'AbortError' || error?.name === 'APIUserAbortError') return false;
+  if (error?.modelGone) return true; // 保存的 Claude 模型已不在清單且回 404（app.js 的 providerChain 標記）
   if (error?.timeout || error?.network || error instanceof TypeError) return true;
   if (typeof error?.status === 'number') return [400, 401, 403, 429].includes(error.status) || error.status >= 500;
   return /usage_limit|usage_unavailable|rate_limit|insufficient|quota|overloaded|server_error|invalid_request|分析連線中斷/i.test(error?.message || '');
@@ -142,8 +143,9 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
   // 背景分析：成功即自動存成餐點。
   app.post('/api/analyze', async (req, res) => {
     requireProvider(req); const journal = req.journal;
-    const { text = '', photo = '', model, fallback = journal.preferences().fallback } = req.body;
+    const { text = '', photo = '', model, fallback = journal.preferences().fallback, barcode = '' } = req.body;
     if (typeof text !== 'string' || text.length > 4000 || (!text.trim() && !photo)) return res.status(400).json({ error: '請選一張照片或描述餐點。' });
+    if (barcode !== '' && (typeof barcode !== 'string' || !/^\d{8,14}$/.test(barcode))) return res.status(400).json({ error: '條碼需為 8～14 位數字。' });
     validPhoto(photo);
     if (!['web', 'llm'].includes(fallback)) return res.status(400).json({ error: '缺資料處理方式不正確。' });
     const run = await inference(req, model);
@@ -152,7 +154,11 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
     const emit = ({ label, message }) => { steps.push({ label, message }); journal.updateJob(id, { steps }); };
     runJob(journal, id, run, async () => {
       const analyzed = await analyzeMeal({ text, photo, fallback, at: new Date(journal.getJob(id)?.createdAt ?? Date.now()), journal, infer: run.infer, emit, signal: run.signal });
-      const result = { ...analyzed, items: run.tag(analyzed.items), servedBy: run.servedBy() };
+      // 條碼查不到後改拍營養標示（ADR 0013）：照片只讀出一項且熱量讀自這張照片的標示時，條碼與標示出自同一包裝，自動存檔就附上條碼。
+      // 本機庫命中的項目（matched）來源可能也是 label，但不是這次讀到的標示，只靠名稱相同不附。
+      const only = analyzed.items.length === 1 && analyzed.items[0];
+      const items = barcode && photo && only?.source === 'label' && !only.matched ? [{ ...analyzed.items[0], barcode }] : analyzed.items;
+      const result = { ...analyzed, items: run.tag(items), servedBy: run.servedBy() };
       // 自動存成餐點（時間用工作建立時的本機時間），使用者之後再改；未經確認的 AI 估算不寫入共用食物庫。
       const job = journal.getJob(id); if (!job) return {}; // 工作已刪除：不存餐點
       const at = new Date(job.createdAt); const pad = n => String(n).padStart(2, '0');
