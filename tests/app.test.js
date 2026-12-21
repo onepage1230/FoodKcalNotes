@@ -1752,3 +1752,13 @@ test('條碼保存：AI 查條碼確認的品名命中來源為 manual 的既有
   await f.request('/api/meals', barcodeMeal({ name: '另一個飲料', matched: true, foodId: far, source: 'manual', barcode: '4710088000028' }));
   assert.equal(f.journal.findByBarcode('4710088000028'), null); // 熱量差太多不附
 });
+
+test('改拍營養標示的工作記著條碼：重新整理後從工作紀錄讀回，重試照樣帶；沒帶條碼的工作為空字串', async t => {
+  const f = await fixture(t, { barcodeFetcher: offFetcher() });
+  const photo = 'data:image/jpeg;base64,AAAA';
+  const withCode = await (await f.request('/api/analyze', { model: 'gpt-5.6-terra', photo, barcode: BARCODE })).json();
+  const plain = await (await f.request('/api/analyze', { model: 'gpt-5.6-terra', text: '一碗飯' })).json();
+  assert.equal((await (await f.request('/api/jobs/' + withCode.id)).json()).barcode, BARCODE);
+  assert.equal((await (await f.request('/api/jobs/' + plain.id)).json()).barcode, '');
+  assert.ok((await (await f.request('/api/jobs')).json()).jobs.some(j => j.id === withCode.id && j.barcode === BARCODE));
+});
