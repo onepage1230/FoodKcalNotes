@@ -16,6 +16,7 @@ npm start                                  # http://127.0.0.1:3000，PORT 可覆
 npm run dev                                # Vite middleware 模式；拒絕所有遠端（Tailscale）要求
 npm run import-foods -- data/xxx.json [--dry-run]
 npm run fill-nutrients -- data/tfda-common.json [--dry-run]   # 用內附資料補既有食物庫的營養素（Docker 要在容器內執行）
+npm run probe-claude-models                # 用已保存的 Claude key 比對模型能力旗標（docs/probe-claude-models.md）
 docker-compose up -d --build               # 見 README「Docker／群暉 NAS 部署」
 ```
 

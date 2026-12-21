@@ -25,6 +25,10 @@ Anthropic 的 Models API（`GET /v1/models`）會回報每個模型的 `lifecycl
 - 能力旗標依賴 API 回報的正確性。官方的 `code_execution` 定義涵蓋「動態過濾」，但沒有直接寫 `web_search_20260209` 這個版本名稱。
 - ChatGPT 新系列（例如不以 `gpt-` 開頭）仍需改程式才會出現。
 
+## 驗證
+
+能力旗標與種子清單是否一致，用 `scripts/probe-claude-models.mjs` 確認，步驟見 [probe-claude-models.md](../probe-claude-models.md)。尚未在真實 API 上執行（目前沒有使用 Claude API）。
+
 ## 何時重新評估
 
 - 新模型雖然通過能力過濾，實際呼叫卻回 400：代表過濾條件不足，要補條件。
