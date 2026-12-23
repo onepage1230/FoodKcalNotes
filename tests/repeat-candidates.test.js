@@ -168,6 +168,43 @@ test('今天前後 90 分鐘內（含 90）已有任何餐點就不顯示；91 �
   assert.equal(withToday('09:31').length, 1); assert.equal(withToday('06:29').length, 1);
 });
 
+// 同一餐分開記（ADR 0011 第 4 點）：今天附近的餐點只擋「已吃到的項目」與「過去沒有同一天分開記過的餐點」。
+const TODAY = '2026-11-05', DAYS = ['2026-11-02', '2026-11-03', '2026-11-04'];
+const split = DAYS.flatMap(d => [meal(d, '08:00', ['三明治']), meal(d, '08:05', ['豆漿'])]);
+const left = (past, ...todays) => pick([...past, ...todays.map(([time, ...names]) => meal(TODAY, time, names))]).map(c => c.name);
+test('同一餐分開記：記了三明治後豆漿仍顯示，兩項都記了才全部消失', () => {
+  assert.deepEqual(left(split), ['三明治', '豆漿']);
+  assert.deepEqual(left(split, ['08:00', '三明治']), ['豆漿']);
+  assert.deepEqual(left(split, ['08:05', '豆漿']), ['三明治']);
+  assert.deepEqual(left(split, ['08:00', '三明治'], ['08:05', '豆漿']), []);
+});
+test('同一餐分開記：記下後再加項目，其餘仍顯示；合成一筆記則都算已記', () => {
+  assert.deepEqual(left(split, ['08:00', '三明治', '起司']), ['豆漿']);
+  assert.deepEqual(left(split, ['08:00', '三明治', '豆漿']), []);
+});
+test('有時一起記、有時分開記：記了一項後，含該項的整份餐點不再顯示；記了整份則單項不再顯示', () => {
+  const mixed = [...split, ...['2026-10-29', '2026-10-30'].map(d => meal(d, '08:00', ['三明治', '豆漿']))];
+  assert.deepEqual(left(mixed), ['三明治', '三明治、豆漿', '豆漿']);
+  assert.deepEqual(left(mixed, ['08:00', '三明治']), ['豆漿']);
+  assert.deepEqual(left(mixed, ['08:00', '三明治', '豆漿']), []);
+});
+test('不同天輪替的餐點：記了其中一種，另一種不再顯示；沒吃過的東西照舊擋掉整個時段', () => {
+  const porridge = ['2026-10-29', '2026-10-30'].map(d => meal(d, '08:00', ['粥']));
+  assert.deepEqual(left([...split, ...porridge], ['08:00', '粥']), []);
+  assert.deepEqual(left([...split, ...porridge], ['08:00', '三明治']), ['豆漿']);
+  assert.deepEqual(left(split, ['08:00', '蛋餅']), []);
+});
+test('同一餐分開記：要與今天附近每一筆都曾一起出現；豆漿配三明治或飯糰，選了三明治後飯糰不再顯示', () => {
+  const rice = ['2026-10-29', '2026-10-30'].flatMap(d => [meal(d, '08:00', ['飯糰']), meal(d, '08:05', ['豆漿'])]);
+  assert.deepEqual(left([...split, ...rice], ['08:05', '豆漿']).sort(), ['三明治', '飯糰'].sort());
+  assert.deepEqual(left([...split, ...rice], ['08:05', '豆漿'], ['08:00', '三明治']), []);
+});
+test('同一餐分開記：過去同一天但相差超過 90 分鐘不算一起；假日規則相同', () => {
+  const apart = [meal('2026-11-02', '08:00', ['三明治']), meal('2026-11-02', '10:00', ['豆漿']), meal('2026-11-03', '09:00', ['三明治']), meal('2026-11-04', '08:00', ['豆漿'])];
+  assert.deepEqual(left(apart, ['08:30', '三明治']), []); // 兩者常見時間為 08:30、09:00
+  assert.deepEqual(pick([...split, meal('2026-11-07', '08:00', ['三明治'])], SAT).map(c => c.name), ['豆漿']);
+});
+
 test('先過濾、依出現次數取前 5 個（同次數最近的優先），最後依時間由早到晚', () => {
   const list = [];
   const add = (name, time, days) => days.forEach(d => list.push(meal(`2026-11-0${d}`, time, [name])));
