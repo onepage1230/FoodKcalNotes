@@ -406,6 +406,34 @@ test('更新 ChatGPT 憑證時連不上：同樣是整體錯誤', async t => {
   f.account.expiresAt = Date.now() + 9e6; const job = await f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
   assert.deepEqual([job.status, job.error], ['error', '連線失敗，請檢查網路後重試。']);
 });
+// 真的 HTTP 伺服器扮演 OpenAI 登入端：fault(路徑, 內容, 回應) 回傳 true 代表自己處理這次回應（/d 登入設定、/t 憑證）。
+async function authServer(t, fault) {
+  const bodies = { '/d': { issuer: ISSUER, authorization_endpoint: `${ISSUER}/a`, token_endpoint: `${ISSUER}/t`, jwks_uri: `${ISSUER}/j` }, '/t': { access_token: 'new-test-token', expires_in: 3600, scope: 'chatgpt.tokens.use.direct' } };
+  const server = createServer((req, res) => { req.resume(); const text = JSON.stringify(bodies[req.url]); if (fault(req.url, text, res)) return; res.end(text); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  return createOAuth((url, options) => fetch(`http://127.0.0.1:${server.address().port}${String(url).endsWith('/t') ? '/t' : '/d'}`, options));
+}
+const cutAt = path => (url, text, res) => { if (url !== path) return false; res.writeHead(200, { 'Content-Length': text.length }); res.write(text.slice(0, 5)); setTimeout(() => res.socket.destroy(), 20); return true; };
+// 甲菜在食物庫、乙菜要查；辨識完成後 ChatGPT 憑證到期，查乙菜前要更新。
+async function expiring(t, oauth, lookup) {
+  const f = await fixture(t, { oauth, fetcher: async (url, options) => { const recognizing = options.body && Array.isArray(JSON.parse(options.body).input[0].content);
+    if (options.body && !recognizing && lookup) return lookup(url, options);
+    const response = await stallingFetcher(['甲菜', '乙菜'], [], 0)(url, options); if (recognizing) f.account.expiresAt = 0; return response; } });
+  f.journal.putFood({ name: '甲菜', kcalPer100g: 100, source: 'manual', ...FILL }); f.account.expiresAt = Date.now() + 9e6;
+  const job = await f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
+  return [job.status, job.error, f.journal.recentMeals().map(m => m.items.map(i => [i.name, !!i.unresolved]))];
+}
+test('更新 ChatGPT 憑證時，回應內容讀到一半斷線：整餐失敗，不把查不到的項目存成待填', async t => {
+  for (const path of ['/d', '/t']) assert.deepEqual(await expiring(t, await authServer(t, cutAt(path))), ['error', '連線失敗，請檢查網路後重試。', []], path);
+});
+test('更新 ChatGPT 憑證：斷線標記為網路錯誤，JSON 格式錯誤不標', async t => {
+  const refresh = async fault => (await authServer(t, fault)).refresh({ client_id: 'c', refresh_token: 'fake' });
+  for (const path of ['/d', '/t']) {
+    await assert.rejects(refresh(cutAt(path)), { network: true }, path);
+    await assert.rejects(refresh((url, text, res) => url === path && !!res.end('不是 JSON')), error => error instanceof SyntaxError && !error.network, path);
+  }
+  assert.equal((await refresh(() => false)).access_token, 'new-test-token');
+});
 test('分析途中使用者停止（登出）：工作顯示「分析已停止。」，不存餐點', async t => {
   const asked = []; const f = await fixture(t, { fetcher: stallingFetcher(eightDishes, asked, 0) });
   const running = f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
