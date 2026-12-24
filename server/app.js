@@ -233,7 +233,7 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   }
   async function ensureToken(account) {
     if (account.expiresAt > Date.now() + 30000) return account.access_token;
-    if (!account.refresh_token) throw Object.assign(new Error('登入已過期，請重新授權。'), { status: 401 });
+    if (!account.refresh_token) throw expected(Object.assign(new Error('登入已過期，請重新授權。'), { status: 401 })); // 本機判定，開啟首頁時會提示
     // Step 2：同一帳號只執行一次 refresh，避免旋轉憑證互相覆寫。
     if (!refreshing.has(account.client_id)) {
       refreshing.set(account.client_id, (async () => {
