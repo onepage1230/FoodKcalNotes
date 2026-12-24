@@ -53,8 +53,8 @@ async function fixture(t, extra = {}) {
   t.after(() => journal.close());
   const friends = new Map();
   const journalFor = login => { if (!friends.has(login)) { const j = createJournal(':memory:', { foods: journal, photoLimit: extra.friendPhotoLimit || 0 }); t.after(() => j.close()); extra.onFriend?.(j); friends.set(login, j); } return friends.get(login); };
-  const { app, errors, pending } = createApp({ store, origin, oauth, fetcher, journal, ...extra,
-    remoteOrigins: ['https://pc.example.ts.net'], ownerLogin: 'owner@example.com', journalFor,
+  const { app, errors, pending } = createApp({ store, origin, oauth, fetcher, journal, ownerLogin: 'owner@example.com', ...extra,
+    remoteOrigins: ['https://pc.example.ts.net'], journalFor,
     listJournals: () => [{ id: 'owner', login: 'owner@example.com', owner: true, journal }, ...[...friends].map(([login, j]) => { j.setMeta('login', login); return { id: login.replace(/[^a-z]/g, ''), login, owner: false, journal: j }; })] });
   app.get('/', (req, res) => res.send('test'));
   app.use(errors); server.on('request', app);
@@ -1359,17 +1359,23 @@ test('OWNER_TOKEN：重啟後以同一個 token 建立的 app 接受舊 cookie�
 });
 // 長時間開著的分頁：clock(小時) 把伺服器時間移到測試開始後的第幾小時。
 function hours(t) { const start = Date.now(); t.mock.timers.enable({ apis: ['Date'], now: start }); return h => t.mock.timers.setTime(start + h * 3600_000); }
-// 模擬一個瀏覽器：分頁共用 cookie，各自記住 CSRF；sent 記錄送出的要求。
+// 模擬一個瀏覽器：分頁共用 cookie 與 Web Locks，各自記住 CSRF；sent 記錄送出的要求，b.server 可換成重啟後的伺服器。
+// hook(階段, 要求)：在送出前（send）與瀏覽器收到回應、寫入 cookie 前（arrive）暫停，用來排定先後。
 async function browser(f, { base = {}, jar = new Map() } = {}) {
-  const sent = [];
-  const fetcher = async (url, { method = 'GET', headers = {}, body } = {}) => {
-    sent.push(`${method} ${url}`);
-    const res = await f.request(url, body && JSON.parse(body), { method, ...base, ...headers, cookie: [...jar].map(c => c.join('=')).join('; ') });
-    for (const c of res.headers.getSetCookie()) { const [, name, value] = /^([^=]+)=([^;]*)/.exec(c); jar.set(name, value); }
-    return res;
+  let last = Promise.resolve(); const locks = { request: (name, run) => { const result = last.then(run); last = result.catch(() => {}); return result; } };
+  const b = { server: f, jar, base, sent: [], count: x => b.sent.filter(s => s === x).length };
+  b.tab = async ({ hook = async () => {} } = {}) => {
+    const fetcher = async (url, { method = 'GET', headers = {}, body } = {}) => {
+      const name = `${method} ${url}`; b.sent.push(name); await hook('send', name);
+      const res = await b.server.request(url, body && JSON.parse(body), { method, ...base, ...headers, cookie: [...jar].map(c => c.join('=')).join('; ') });
+      await hook('arrive', name);
+      for (const c of res.headers.getSetCookie()) { const [, name, value] = /^([^=]+)=([^;]*)/.exec(c); jar.set(name, value); }
+      return res;
+    };
+    const csrf = { current: '' }; const api = createApi({ csrf, onPairing: () => b.sent.push('配對畫面'), fetcher, locks });
+    await fetcher('/'); csrf.current = (await api('/api/status')).csrf; return api;
   };
-  const tab = async () => { const csrf = { current: '' }; const api = createApi({ csrf, onPairing: () => sent.push('配對畫面'), fetcher }); await fetcher('/'); csrf.current = (await api('/api/status')).csrf; return api; };
-  return { jar, sent, base, tab, count: x => sent.filter(s => s === x).length };
+  return b;
 }
 
 test('session 持續使用就延長：第 23 小時用過，第 24.1 小時仍有效，cookie 也一起延長；閒置超過 24 小時才失效', async t => {
@@ -1379,12 +1385,20 @@ test('session 持續使用就延長：第 23 小時用過，第 24.1 小時仍�
   clock(23);
   const used = await f.request('/api/status'); assert.equal(used.status, 200);
   const cookie = setCookie(used); assert.ok(cookie.startsWith(f.cookie + ';')); // 同一個 session，只延長期限
-  assert.match(cookie, /Max-Age=86400;/); assert.match(cookie, /Path=\//); assert.match(cookie, /HttpOnly/); assert.match(cookie, /SameSite=Lax/); assert.doesNotMatch(cookie, /Secure/);
+  assert.match(cookie, /Max-Age=90000;/); assert.match(cookie, /Path=\//); assert.match(cookie, /HttpOnly/); assert.match(cookie, /SameSite=Lax/); assert.doesNotMatch(cookie, /Secure/);
   assert.match(setCookie(await f.request('/api/status', undefined, friend)), /Secure/);
   assert.equal(setCookie(await f.request('/api/status')), '');
   clock(24.1); assert.equal((await f.request('/api/meals', meal)).status, 200);
   clock(24.1 + 24.1);
   const expired = await f.request('/api/status'); assert.equal(expired.status, 401); assert.equal((await expired.json()).renewSession, true);
+});
+test('節流期間最後一次使用後，session 與 cookie 都還能閒置 24 小時', async t => {
+  const clock = hours(t); const f = await fixture(t); const created = await f.request('/', undefined, { cookie: '' });
+  const h = { cookie: setCookie(created).split(';')[0] }, cookieHours = Number(/Max-Age=(\d+)/.exec(setCookie(created))[1]) / 3600;
+  clock(50 / 60); const used = await f.request('/api/status', undefined, h);
+  assert.equal(used.status, 200); assert.equal(setCookie(used), ''); // 沒有重送 cookie，所以取得時的 cookie 就要夠久
+  assert.ok(cookieHours >= 50 / 60 + 24, `cookie 只有 ${cookieHours} 小時`);
+  clock(50 / 60 + 23.9); assert.equal((await f.request('/api/status', undefined, h)).status, 200);
 });
 test('重新開啟首頁也會延長 session', async t => {
   const clock = hours(t); const f = await fixture(t);
@@ -1404,6 +1418,25 @@ test('兩個分頁：一個分頁換了 session，另一個分頁的舊 CSRF 也
   await second('/api/meals', { ...meal, name: '第二個分頁' });
   assert.deepEqual(f.journal.meals(day).map(m => m.name).sort(), ['第二個分頁', meal.name].sort());
 });
+test('兩個分頁同時換 session：兩筆餐點都寫入，各一次', async t => {
+  const clock = hours(t); const f = await fixture(t); const b = await browser(f);
+  const event = () => Promise.withResolvers(), firstHome = event(), secondRefused = event(), firstStatus = event(), secondHome = event();
+  let racing = false, secondRenewing = false;
+  // 第二個分頁在第一個分頁送出 GET / 之後、收到新 cookie 之前得知要換 session；若它也直接送出 GET /，新 cookie 會在第一個分頁取得 CSRF 之後、重送之前覆寫。
+  const first = await b.tab({ hook: async (stage, name) => { if (!racing) return;
+    if (stage === 'send' && name === 'GET /') firstHome.resolve();
+    if (stage === 'arrive' && name === 'GET /') { await secondRefused.promise; await new Promise(setImmediate); }
+    if (stage === 'arrive' && name === 'GET /api/status') { firstStatus.resolve(); if (secondRenewing) { await secondHome.promise; await new Promise(setImmediate); } } } });
+  const second = await b.tab({ hook: async (stage, name) => { if (!racing) return;
+    if (stage === 'arrive' && name === 'POST /api/meals') { await firstHome.promise; secondRefused.resolve(); }
+    if (stage === 'send' && name === 'GET /') secondRenewing = true;
+    if (stage === 'arrive' && name === 'GET /') { await firstStatus.promise; secondHome.resolve(); } } });
+  clock(26); racing = true; b.sent.length = 0;
+  const results = await Promise.allSettled([first('/api/meals', meal), second('/api/meals', { ...meal, name: '第二個分頁' })]);
+  assert.deepEqual(results.map(r => r.reason?.message || r.status), ['fulfilled', 'fulfilled']);
+  assert.deepEqual(f.journal.meals(day).map(m => m.name).sort(), ['第二個分頁', meal.name].sort());
+  assert.equal(b.count('POST /api/meals'), 4); // 各送一次、各重送一次
+});
 test('AI 服務未登入的 401 不換 session', async t => {
   const f = await fixture(t); f.account.access_token = ''; const b = await browser(f); const api = await b.tab(); b.sent.length = 0;
   await assert.rejects(api('/api/analyze', { model: '', text: '飯' }), { status: 401 });
@@ -1419,12 +1452,49 @@ test('OWNER_TOKEN：配對失效的分頁不論 session 是否過期都回到配
   }
   assert.equal(f.journal.meals(day).length, 0);
 });
-test('換了 Tailscale 身分的分頁：不把原身分的餐點重送到另一本日誌', async t => {
-  const f = await fixture(t); const b = await browser(f, { base: tsRemote('owner@example.com') }); const api = await b.tab();
-  Object.assign(b.base, tsRemote('friend@example.com'));
-  for (let i = 0; i < 2; i++) await assert.rejects(api('/api/meals', meal), /身分已變更/); // 第二次已有新身分的 session，仍不能寫入
-  assert.equal(f.journal.meals(day).length, 0);
-  assert.deepEqual((await (await f.request(`/api/journal?day=${day}`, undefined, tsRemote('friend@example.com'))).json()).meals, []);
+// 擁有者的分頁開著時，瀏覽器改用朋友的 Tailscale 身分；朋友的日誌已有一筆餐點。
+async function switched(t, options) {
+  const f = await fixture(t), friend = tsRemote('friend@example.com'); await f.request('/api/meals', { ...meal, name: '朋友午餐' }, friend);
+  const b = await browser(f, { base: tsRemote('owner@example.com') }); const api = await b.tab(options); Object.assign(b.base, friend); b.sent.length = 0;
+  return { f, b, api, refused: async () => {
+    for (const call of [() => api(journalUrl), () => api('/api/meals', meal), () => api(journalUrl), () => api('/api/status'), () => api('/api/meals', meal)]) await assert.rejects(call(), /身分已變更/);
+    assert.equal(f.journal.meals(day).length, 0);
+    assert.deepEqual((await (await f.request(journalUrl, undefined, friend)).json()).meals.map(m => m.name), ['朋友午餐']);
+  } };
+}
+const journalUrl = `/api/journal?day=${day}`;
+test('換了 Tailscale 身分的分頁：之後的讀取與寫入全部拒絕，換回原身分也要重新載入', async t => {
+  const { b, refused } = await switched(t);
+  await refused(); Object.assign(b.base, tsRemote('owner@example.com')); await refused();
+});
+test('換了 Tailscale 身分的分頁：換 session 途中送出的讀取也拿不到另一本日誌', async t => {
+  const seen = Promise.withResolvers(); let api, during, renewing = false;
+  const s = await switched(t, { hook: async (stage, name) => { if (!renewing) return;
+    if (stage === 'send' && name === 'GET /api/status') { during ??= Promise.allSettled([api(journalUrl)]); await seen.promise; } // 此時已換成新身分的 cookie，尚未比對
+    if (stage === 'arrive' && name === `GET ${journalUrl}`) seen.resolve(); } });
+  api = s.api; renewing = true;
+  await assert.rejects(api('/api/meals', meal), /身分已變更/);
+  assert.match(String((await during)[0].reason), /身分已變更/); await s.refused();
+});
+test('換了 Tailscale 身分的分頁：換 session 途中斷線、或由另一個分頁換掉 cookie，之後仍拒絕讀寫', async t => {
+  let offline = false;
+  const cut = await switched(t, { hook: async (stage, name) => { if (offline && name === 'GET /api/status') { offline = false; throw new TypeError('斷線'); } } });
+  offline = true; await assert.rejects(cut.api('/api/meals', meal), TypeError); await cut.refused();
+  const other = await switched(t); await other.b.tab(); await other.refused();
+});
+test('OWNER_LOGIN 改變後重啟：同一個登入名稱換了日誌就不重送；日誌沒變則照常重送', async t => {
+  const login = 'owner@example.com', names = async (f, base) => (await (await f.request(journalUrl, undefined, base)).json()).meals.map(m => m.name);
+  const start = async server => { const b = await browser(server, { base: tsRemote(login) }); return { b, api: await b.tab() }; };
+  const owner = await fixture(t), same = await fixture(t), moved = await fixture(t, { ownerLogin: 'new@example.com' });
+  let { b, api } = await start(owner); b.server = same; await api('/api/meals', meal); assert.deepEqual(await names(same), [meal.name]);
+  for (const [from, to] of [[owner, moved], [moved, owner]]) {
+    ({ b, api } = await start(from)); b.server = to; b.sent.length = 0;
+    await assert.rejects(api('/api/meals', meal), /身分已變更/); assert.equal(b.count('POST /api/meals'), 1);
+    assert.deepEqual(await names(to, tsRemote(login)), []); assert.deepEqual(await names(to), []);
+  }
+  // 朋友變成尚未配對的擁有者：回到配對畫面
+  ({ b, api } = await start(moved)); b.server = await fixture(t, { ownerToken: OWNER });
+  await assert.rejects(api('/api/meals', meal), /尚未配對/); assert.equal(b.sent.at(-1), '配對畫面');
 });
 test('OWNER_TOKEN 關閉（預設）：本機不需配對，/api/pair 404，狀態不帶 pairing', async t => {
   const f = await fixture(t);

@@ -11,7 +11,7 @@ function client(routes) {
     sent.push(`${options.method || 'GET'} ${url} ${options.headers?.['X-CSRF-Token'] || ''}`.trim());
     const list = routes[url]; return (list.length > 1 ? list.shift() : list[0])();
   };
-  return { sent, csrf, api: createApi({ csrf, onPairing: () => sent.push('配對畫面'), fetcher }) };
+  return { sent, csrf, api: createApi({ csrf, onPairing: () => sent.push('配對畫面'), fetcher, locks: null }) };
 }
 const renewed = { '/': [() => new Response('<html>')], '/api/status': [() => ok({ csrf: 'new', user: '' })] };
 
