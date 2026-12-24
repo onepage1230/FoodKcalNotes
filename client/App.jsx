@@ -3,6 +3,7 @@ import Admin from './Admin.jsx';
 import { planProgress, planLineSpec, planToSave, restartPlan, effectiveStartGoal, planSummary, planTrendNote, planPreviewText, planSaveNote } from './plan.js';
 import { planContext } from './plan-context.js';
 import { latest } from './latest.js';
+import { createApi } from './api.js';
 import { WEIGHT_MIN, WEIGHT_MAX } from './weight.js';
 import WeightCard from './WeightCard.jsx';
 import { NUTRIENT_GOALS, nutrientGoals, goalInfo, goalStatus, GOAL_STATUS_TEXT } from './nutrient-goals.js';
@@ -98,15 +99,7 @@ export default function App() {
   const filteredFoods=foods.filter(f=>(f.name+' '+f.aliases.join(' ')).toLowerCase().includes(query.toLowerCase())&&(group==='全部'||foodGroup(f)===group));
   const groups=Object.entries(foods.reduce((c,f)=>{const g=foodGroup(f);c[g]=(c[g]||0)+1;return c;},{})).sort((a,b)=>b[1]-a[1]);
 
-  async function api(url, body, method) {
-    const response=await fetch(url,{method:method || (body!==undefined?'POST':'GET'),
-      headers:body!==undefined || method==='DELETE'?{'Content-Type':'application/json','X-CSRF-Token':csrf.current}:{},
-      ...(body!==undefined?{body:JSON.stringify(body)}:{})});
-    const data=await response.json();
-    if(data.pairing&&response.status===401){location.replace('/');throw new Error(data.error);} // 配對失效（換了配對碼）：回首頁顯示配對畫面
-    if(!response.ok)throw Object.assign(new Error(data.error || `要求失敗 (${response.status})`),{status:response.status}); // status：條碼查詢要分辨 503（暫時無法查詢）
-    return data;
-  }
+  const api=useRef(createApi({csrf,onPairing:()=>location.replace('/')})).current;
   const notify=message=>{setToast(message);};
   useEffect(()=>{if(!toast)return;const t=setTimeout(()=>setToast(''),3500);return()=>clearTimeout(t);},[toast]);
   // 候選餐點只屬於今天：每次載入今天的日誌（記完、刪除、換日都會呼叫 loadJournal）就重新取得；失敗只是不顯示。
