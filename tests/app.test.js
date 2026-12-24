@@ -435,7 +435,7 @@ test('更新 ChatGPT 憑證：斷線標記為網路錯誤，JSON 格式錯誤不
   assert.equal((await refresh(() => false)).access_token, 'new-test-token');
 });
 test('更新 ChatGPT 憑證逾時：整餐失敗；模型呼叫逾時仍只影響那一項', async t => {
-  const real = AbortSignal.timeout; t.mock.method(AbortSignal, 'timeout', () => real.call(AbortSignal, 50)); // 所有逾時縮短成 50 毫秒，伺服器收到要求後不回應
+  const real = AbortSignal.timeout; t.mock.method(AbortSignal, 'timeout', ms => real.call(AbortSignal, ms / 300)); // 所有逾時等比縮短（更新憑證 67、100 毫秒，模型呼叫 500 毫秒），伺服器收到要求後不回應
   for (const path of ['/d', '/t']) assert.deepEqual(await expiring(t, await authServer(t, url => url === path)), ['error', '連線失敗，請檢查網路後重試。', []], path);
   const stuck = (url, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
   assert.deepEqual(await expiring(t, await authServer(t, () => false), stuck), ['done', '', [[['甲菜', false], ['乙菜', true]]]]);
