@@ -2149,7 +2149,7 @@ test('錯誤紀錄：有搜尋但沒有可核對的來源、判斷為同一種�
   f.calls.reply = body => body.tools ? searchedReply(guess(100)) : oneDish(body);
   assert.deepEqual((await f.analyze({ model: MODEL, text: '甲菜', fallback: 'web' })).result.warnings, [NO_SOURCE]);
   const id = f.journal.putFood({ name: '加多寶涼茶（含糖）', kcalPer100g: 34, source: 'manual', ...FILL });
-  f.calls.reply = body => body.tools ? JSON.stringify({ sameAs: id }) : JSON.stringify({ name: '餐', items: [{ name: '加多寶有糖罐裝涼茶', grams: 310 }] });
+  f.calls.reply = body => body.tools ? JSON.stringify({ sameAs: id }) : JSON.stringify({ name: '餐', items: [{ name: '加多寶有糖罐裝涼茶', aliases: ['加多寶罐裝涼茶'], grams: 310 }] });
   assert.equal((await f.analyze({ model: MODEL, text: '涼茶', fallback: 'web' })).result.items[0].foodId, id);
   assert.deepEqual(log.lines(), []);
 });
