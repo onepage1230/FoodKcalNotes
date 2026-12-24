@@ -87,13 +87,13 @@ function part(p) {
 // SDK 錯誤轉成中文訊息並保留 status；中止交給呼叫端（逾時重試依 signal 判斷）。
 function mapError(error) {
   if (error instanceof Anthropic.APIUserAbortError) return error;
-  if (error instanceof Anthropic.APIConnectionError) return Object.assign(new Error('Claude 連線失敗，請檢查網路後重試。'), { network: true });
+  if (error instanceof Anthropic.APIConnectionError) return Object.assign(new Error('Claude 連線失敗，請檢查網路後重試。', { cause: error }), { network: true });
   if (typeof error?.status === 'number') {
     // 附上 API 自己的簡短說明（最多 200 字，遮蔽任何像金鑰的字串）。
     const detail = typeof error.error?.error?.message === 'string' ? redactKey(error.error.error.message).slice(0, 200) : '';
     const hint = [401, 403].includes(error.status) ? '請檢查 API key。' : error.status === 400 ? '' : '請查看帳號用量或重試。';
     return Object.assign(new Error(`Claude 要求失敗（HTTP ${error.status}）${detail ? `：${detail}${hint && ` ${hint}`}` : `。${hint || '要求格式不符。'}`}`),
-      { status: error.status });
+      { status: error.status, code: error.error?.error?.type });
   }
   return asNetwork(error); // SDK 只包裝取得回應前的連線錯誤；回應內容讀到一半斷線時是原本的 TypeError
 }

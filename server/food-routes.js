@@ -1,6 +1,7 @@
 import { analyzeMeal, lookupItem, backfillNutrients, parseJSON } from './food-analysis.js';
 import { NUTRIENT_KEYS } from '../client/nutrients.js';
 import { settled } from '../client/item-request.js';
+import { logError, expected } from './error-log.js';
 import { validPhoto, validDate, validTime } from './journal.js';
 import { repeatCandidates, localDay, localTime, shiftDay, RANGE_DAYS } from './repeat-candidates.js';
 
@@ -61,6 +62,7 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
           if (!served || served.id === primary) served = p;
           return result;
         } catch (error) {
+          if (!stop.aborted) logError(`AI ${p.id} ${p.model}`, error); // 之後換服務成功也要留下紀錄
           if (stop.aborted || !fallbackWorthy(error)) throw error;
           last = error;
         }
@@ -123,7 +125,8 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
       const names = (Array.isArray(list) ? list : []).filter(n => typeof n === 'string').map(n => n.trim().slice(0, 100)).filter(Boolean);
       res.json({ candidates: [...new Set(names)].slice(0, 3) });
     } catch (error) {
-      if (error.timeout) error = new Error('查詢逾時，請重試或改用拍營養標示、手動新增。');
+      if (run.signal.aborted) expected(error); // 關掉頁面或登出
+      if (error.timeout) error = new Error('查詢逾時，請重試或改用拍營養標示、手動新增。', { cause: error });
       throw error;
     } finally { run.done(); }
   });
@@ -135,9 +138,10 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
     controllers.set(id, run);
     work()
       .then(done => journal.updateJob(id, { status: 'done', ...done }),
-        error => journal.updateJob(id, { status: 'error', result: error.result, error: error.timeout ? '分析逾時，請重試。' : run.signal.aborted ? '分析已停止。'
-          : /[一-鿿]/.test(error.message) ? error.message : '連線失敗，請檢查網路後重試。' }))
-      .catch(() => {}) // 日誌已關閉（例如伺服器結束）時忽略。
+        error => { if (!run.signal.aborted) logError('背景工作', error);
+          journal.updateJob(id, { status: 'error', result: error.result, error: error.timeout ? '分析逾時，請重試。' : run.signal.aborted ? '分析已停止。'
+            : /[一-鿿]/.test(error.message) ? error.message : '連線失敗，請檢查網路後重試。' }); })
+      .catch(error => { if (error?.code !== 'ERR_INVALID_STATE') logError('背景工作結果未存入', error); }) // ERR_INVALID_STATE：日誌已關閉（伺服器結束），忽略。
       .finally(() => { controllers.delete(id); run.done(); });
   }
   // 建立工作失敗（例如資料庫錯誤）時要釋放已佔用的並行名額與 running 登記，否則朋友的名額會一直被占住到重啟。
@@ -192,8 +196,8 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
       const [result] = run.tag([looked]);
       // 查詢期間餐點可能被編輯過：以最新內容為準，只取代這一項。
       const meal = journal.meal(mealId); const current = meal?.items.find(i => i.id === itemId);
-      if (!current) throw new Error('品項已被刪除。');
-      if (settled(old, current)) throw new Error(`「${current.name}」在查詢期間已修改，保留你的內容。`);
+      if (!current) throw expected(new Error('品項已被刪除。'));
+      if (settled(old, current)) throw expected(new Error(`「${current.name}」在查詢期間已修改，保留你的內容。`));
       const item = { ...current, ...Object.fromEntries(RELOOKUP_FIELDS.filter(k => k in result).map(k => [k, result[k]])),
         id: current.id, grams: current.grams, portionNote: current.portionNote, nutrientsEdited: false, // 新名稱的資料不是使用者手改的
          cache: result.source === 'llm' ? false : result.cache };
@@ -220,7 +224,8 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
       const { items, warnings } = await analyzeMeal({ text: name, photo: '', fallback, journal: req.journal, infer: run.infer, emit() {}, signal: run.signal });
       res.json({ items: run.tag(items), warnings, servedBy: run.servedBy() });
     } catch (error) {
-      if (error.timeout) error = new Error('估算逾時，請重試或手動填寫。');
+      if (run.signal.aborted) expected(error); // 關掉頁面或登出
+      if (error.timeout) error = new Error('估算逾時，請重試或手動填寫。', { cause: error });
       throw error;
     } finally { run.done(); }
   });

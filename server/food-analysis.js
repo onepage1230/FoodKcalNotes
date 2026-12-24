@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readSSE } from './sse.js';
+import { logError } from './error-log.js';
 import { safeUrl, validateFood, validPhoto } from './journal.js';
 import { NUTRIENTS, NUTRIENT_KEYS } from '../client/nutrients.js';
 import { isUnresolved } from '../client/unresolved.js';
@@ -10,7 +11,7 @@ export async function collectResponse(body) {
     if (event.type === 'response.output_text.delta') output += event.delta;
     if (['response.failed', 'response.incomplete', 'error'].includes(event.type)) {
       const code = event.response?.error?.code || event.error?.code || event.code || 'response_failed';
-      throw new Error(`模型分析未完成（${code}），請檢查額度或重試。`);
+      throw Object.assign(new Error(`模型分析未完成（${code}），請檢查額度或重試。`), { code });
     }
     if (event.type === 'response.completed') response = event.response;
   }
@@ -75,6 +76,7 @@ export async function backfillNutrients({ items, infer, emit, signal, warnings }
     }
   } catch (error) {
     if (error?.name === 'AbortError' || signal?.aborted) throw error;
+    logError('補估營養素', error);
     warnings.push('營養素補估未完成，這餐的營養素暫時留空，可稍後手動補上。');
   }
 }
@@ -146,7 +148,7 @@ export async function analyzeMeal({ text, photo, fallback = 'web', at, journal, 
     catch (error) {
       if (linked.aborted) return;
       if (serviceWide(error)) { fatal = error; cancel.abort(); return; }
-      failures.push(error); warnings.push(`「${name}」${error.timeout ? '查詢逾時' : '查不到可用的熱量'}，已標為待填，請補上數字或重新查詢。`);
+      logError('單項待填', error); failures.push(error); warnings.push(`「${name}」${error.timeout ? '查詢逾時' : '查不到可用的熱量'}，已標為待填，請補上數字或重新查詢。`);
       emit({ type: 'step', label: '標為待填', message: `「${name}」沒有查到熱量，其他項目照常記錄。` });
       items[k] = { ...raw[k], kcalPer100g: null, unresolved: true, ...estimatedNutrients(null), source: 'manual', sourceUrl: '', sourceTitle: '', notes: '',
         matched: false, cache: false, foodId: '', similar: journal.candidates([name, ...raw[k].aliases]) };
@@ -212,6 +214,7 @@ export async function lookupItem({ item, fallback = 'web', journal, infer, emit,
     } catch (error) {
       check();
       if (quotaError(error)) throw error;
+      logError('搜尋改為估算', error);
       warnings.push(error.timeout ? `「${item.name}」搜尋逾時，改用 LLM 估算。` : `「${item.name}」搜尋未完成（可能是模型不支援搜尋），改用 LLM 估算。`);
     }
   }
