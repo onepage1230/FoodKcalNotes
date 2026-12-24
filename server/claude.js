@@ -33,7 +33,7 @@ export const webSearchTool = dynamic => ({ type: dynamic ? 'web_search_20260209'
 
 export const createClaudeClient = apiKey => new Anthropic({ apiKey, maxRetries: 1 });
 
-// 把 Responses 風格的 infer body 轉成 Messages API；回傳 { text, citations, searched }，與 ChatGPT 路徑相同。
+// 把 Responses 風格的 infer body 轉成 Messages API；回傳 { text, citations, searched, searchError }，與 ChatGPT 路徑相同。
 // features 來自模型清單（dynamicSearch、fallback）；未知模型兩者皆關，用最保守的參數。
 export function claudeInfer(client, model, { dynamicSearch = false, fallback = false } = seedFeatures(model)) {
   return async ({ instructions, input, tools, tool_choice, schema }, signal) => {
@@ -64,7 +64,8 @@ export function claudeInfer(client, model, { dynamicSearch = false, fallback = f
       .filter(c => c.type === 'web_search_result_location' && safeUrl(c.url))
       .map(c => ({ url: safeUrl(c.url), title: c.title || c.url }));
     const searched = blocks.some(b => b.type === 'web_search_tool_result' && Array.isArray(b.content));
-    return { text: texts.map(b => b.text).join(''), citations, searched };
+    const searchError = blocks.find(b => b.content?.error_code)?.content.error_code; // 工具結果的錯誤代碼，只供錯誤紀錄使用
+    return { text: texts.map(b => b.text).join(''), citations, searched, searchError };
   };
 }
 
