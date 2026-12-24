@@ -1,5 +1,6 @@
 import { analyzeMeal, lookupItem, backfillNutrients, parseJSON } from './food-analysis.js';
 import { NUTRIENT_KEYS } from '../client/nutrients.js';
+import { settled } from '../client/item-request.js';
 import { validPhoto, validDate, validTime } from './journal.js';
 import { repeatCandidates, localDay, localTime, shiftDay, RANGE_DAYS } from './repeat-candidates.js';
 
@@ -192,6 +193,7 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
       // 查詢期間餐點可能被編輯過：以最新內容為準，只取代這一項。
       const meal = journal.meal(mealId); const current = meal?.items.find(i => i.id === itemId);
       if (!current) throw new Error('品項已被刪除。');
+      if (settled(old, current)) throw new Error(`「${current.name}」在查詢期間已修改，保留你的內容。`);
       const item = { ...current, ...Object.fromEntries(RELOOKUP_FIELDS.filter(k => k in result).map(k => [k, result[k]])),
         id: current.id, grams: current.grams, portionNote: current.portionNote, nutrientsEdited: false, // 新名稱的資料不是使用者手改的
          cache: result.source === 'llm' ? false : result.cache };
