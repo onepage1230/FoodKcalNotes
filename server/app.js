@@ -34,6 +34,7 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   const origins = [origin, ...remoteOrigins];
   const remoteHosts = new Set(remoteOrigins.map(o => new URL(o).host));
   const sessions = new Map();
+  const SESSION_TTL = 24 * 3600_000, SESSION_RENEW = 3600_000;
   const pending = new Map();
   const refreshing = new Map();
   const running = new Set(); // 只收可能使用 ChatGPT 帳號的 AI 工作（朋友在 CHATGPT_SHARED 關閉時不算），登入、切換、登出只看這些
@@ -95,7 +96,7 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
     if (session && session.identity !== identity) session = null; // 不同身分的 session 一律視為不存在
     if (!session && req.method === 'GET' && req.path === '/') {
       const id = random();
-      session = { id, csrf: random(), identity, expiresAt: Date.now() + 24 * 3600_000 };
+      session = { id, csrf: random(), identity, expiresAt: 0 }; // 期限與 cookie 由下面的延長步驟設定
       // 每個身分各有上限（擁有者 1000、朋友與未配對各 20），超過就只淘汰該身分最舊的；朋友之間另有全域上限 1000，不會動到擁有者與未配對的 session。
       const evictOldest = match => { for (const [k, s] of sessions) if (match(s)) return sessions.delete(k); };
       const isFriend = s => s.identity !== 'owner' && s.identity !== 'Unpaired';
@@ -103,7 +104,11 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
       if (own >= (identity === 'owner' ? 1000 : 20)) evictOldest(s => s.identity === identity);
       else if (req.friend && friends >= 1000) evictOldest(isFriend);
       sessions.set(id, session);
-      res.cookie('local_session', id, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: 24 * 3600_000, secure: remote });
+    }
+    // 使用中的 session 持續延長（伺服器期限與 cookie 一起），閒置才會過期；距上次延長滿一小時才重送 cookie。
+    if (session && session.expiresAt < Date.now() + SESSION_TTL - SESSION_RENEW) {
+      session.expiresAt = Date.now() + SESSION_TTL;
+      res.cookie('local_session', session.id, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: SESSION_TTL, secure: remote });
     }
     req.localSession = session;
     // 未配對只能開首頁、靜態檔、精簡的 /api/status 與 POST /api/pair；其他 /api、/auth（含 OAuth 回程）一律 401。
@@ -116,9 +121,10 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   app.use(express.json({ limit: '8mb' }));
   app.use(express.urlencoded({ extended: false }));
   app.use(['/api', '/auth/chatgpt'], (req, res, next) => {
-    if (!req.localSession) return res.status(401).json({ error: '請重新開啟首頁。' });
+    // renewSession：前端（client/api.js）可換新 session 後重送。只用在這兩處，因為要求還沒有交給任何處理程式。
+    if (!req.localSession) return res.status(401).json({ error: '請重新開啟首頁。', renewSession: true });
     if (req.method !== 'GET' && (req.headers['x-csrf-token'] || req.body?.csrf) !== req.localSession.csrf)
-      return res.status(403).json({ error: '操作驗證失敗，請重新整理。' });
+      return res.status(403).json({ error: '操作驗證失敗，請重新整理。', renewSession: true });
     next();
   });
   function active() {
