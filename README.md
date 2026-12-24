@@ -164,7 +164,7 @@ ChatGPT 登入與 AI 服務設定只能在電腦上操作；手機可以記錄�
 
 ### 查看錯誤紀錄
 
-服務出錯時，每個錯誤在紀錄裡佔一行。Docker 版執行 `sudo docker-compose logs foodkcal | grep '錯誤'`；用 `npm start` 或 `start.bat` 啟動時，直接顯示在終端機。
+服務出錯時，每個錯誤在紀錄裡佔一行。Docker 版執行 `sudo docker-compose logs foodkcal 2>&1 | grep '錯誤'`；用 `npm start` 或 `start.bat` 啟動時，直接顯示在終端機。
 
 ```text
 [錯誤] 2026-12-24 20:10:01 AI chatgpt gpt-5.6-terra type=Error status=429 code=usage_limit_reached at=server/app.js:261

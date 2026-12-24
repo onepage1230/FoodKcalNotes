@@ -168,7 +168,7 @@ Notes:
 
 ### Viewing the error log
 
-When something fails on the server, each error takes one line in the log. With Docker, run `sudo docker-compose logs foodkcal | grep '錯誤'` (錯誤 means "error"). With `npm start` or `start.bat`, the lines appear in the terminal.
+When something fails on the server, each error takes one line in the log. With Docker, run `sudo docker-compose logs foodkcal 2>&1 | grep '錯誤'` (錯誤 means "error"). With `npm start` or `start.bat`, the lines appear in the terminal.
 
 ```text
 [錯誤] 2026-12-24 20:10:01 AI chatgpt gpt-5.6-terra type=Error status=429 code=usage_limit_reached at=server/app.js:261
