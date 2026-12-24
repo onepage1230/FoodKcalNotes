@@ -2,12 +2,13 @@ node_modules
 dist
 .git
 .claude
-.env
-.env.*
-*.sqlite
-*.sqlite-*
-credentials.json
-master.key
-owner.token
+# 日誌資料與機密：DATA_DIR 可能在專案內（.env.example 預設 ./data-store）。不加 **/ 只比對最上層；結尾的 * 涵蓋寫入中的暫存檔。
+data-store
+**/.env
+**/.env.*
+**/*.sqlite*
+**/credentials.json*
+**/master.key*
+**/owner.token*
 docs
 tests
