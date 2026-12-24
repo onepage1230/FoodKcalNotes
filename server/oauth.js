@@ -20,7 +20,12 @@ export async function verifyIdentity(token, clientId, nonce, jwks) {
   return payload;
 }
 
-export function createOAuth(fetcher = fetch) {
+// 連不上、或串流傳到一半斷線時，fetch 與回覆內容丟出 TypeError：標記 network，才不會和解析壞掉的回覆時的 TypeError 混在一起。
+const asNetwork = error => error instanceof TypeError ? Object.assign(error, { network: true }) : error;
+export const markNetwork = fetcher => async (...args) => { try { return await fetcher(...args); } catch (error) { throw asNetwork(error); } };
+export async function* markBody(body) { try { yield* body; } catch (error) { throw asNetwork(error); } }
+export function createOAuth(rawFetcher = fetch) {
+  const fetcher = markNetwork(rawFetcher);
   let discoveryPromise;
   let jwks;
   async function discovery() {

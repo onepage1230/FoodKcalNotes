@@ -371,8 +371,8 @@ export function createJournal(filename, { foods: shared = null, photoLimit = 0 }
     if (!validDate(day)) throw bad('日期格式不正確。');
     return Array.from({ length: 7 }, (_, index) => {
       const d = new Date(day + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - d.getUTCDay() + index);
-      const key = d.toISOString().slice(0, 10); const list = meals(key);
-      return { day: key, kcal: list.reduce((sum, m) => sum + m.kcal, 0), count: list.length, unresolved: unresolvedCount(list.flatMap(m => m.items)) };
+      const key = d.toISOString().slice(0, 10); const list = meals(key), items = list.flatMap(m => m.items);
+      return { day: key, kcal: list.reduce((sum, m) => sum + m.kcal, 0), count: list.length, items: items.length, unresolved: unresolvedCount(items) };
     });
   }
   // 連勝：從今天（今天還沒記錄則從昨天）往回數，連續「有記錄且總熱量不超過目前目標」的天數。
@@ -391,8 +391,9 @@ export function createJournal(filename, { foods: shared = null, photoLimit = 0 }
   // 管理員檢視用：日誌擁有者等中繼資料、統計與跨日期的最近餐點（不含照片）。
   function stats() {
     const m = db.prepare('SELECT COUNT(*) AS count, MIN(day) AS first, MAX(day) AS last, MAX(created_at) AS updated FROM meals').get();
-    const kcalTotal = db.prepare('SELECT items FROM meals').all().reduce((sum, r) => sum + JSON.parse(r.items).reduce((t, i) => t + kcal(i), 0), 0);
-    return { meals: m.count, firstDay: m.first || '', lastDay: m.last || '', updatedAt: m.updated || '', kcalTotal,
+    const items = db.prepare('SELECT items FROM meals').all().flatMap(r => JSON.parse(r.items));
+    return { meals: m.count, firstDay: m.first || '', lastDay: m.last || '', updatedAt: m.updated || '',
+      kcalTotal: items.reduce((sum, i) => sum + kcal(i), 0), items: items.length, unresolved: unresolvedCount(items),
       foods: library.foods().length, goal: preferences().goal };
   }
   function recentMeals(limit = 100) {

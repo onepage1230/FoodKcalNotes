@@ -7,9 +7,9 @@ export function createApi({ csrf, onPairing, fetcher = fetch, locks = globalThis
   let journal, moved = false; // journal：這個分頁所屬的日誌（/api/status 的識別值）；moved：身分已變更，重新載入前拒絕所有要求
   let renewing = null, renewals = 0; // 同時失敗的要求共用 renewing；renewals 分辨要求送出後是否已經換過 session
   const guard = () => { if (moved) throw new Error('登入身分已變更，請重新開啟首頁。'); };
-  async function send(url, method, body, token = csrf.current) {
+  async function send(url, method, body, token = csrf.current, signal) {
     guard();
-    const response = await fetcher(url, { method, headers: { ...(body !== undefined || method === 'DELETE' ? { 'Content-Type': 'application/json' } : {}), ...(token ? { 'X-CSRF-Token': token } : {}) },
+    const response = await fetcher(url, { signal, method, headers: { ...(body !== undefined || method === 'DELETE' ? { 'Content-Type': 'application/json' } : {}), ...(token ? { 'X-CSRF-Token': token } : {}) },
       ...(body !== undefined ? { body } : {}) });
     const data = await response.json(); guard();
     return { response, data };
@@ -28,12 +28,13 @@ export function createApi({ csrf, onPairing, fetcher = fetch, locks = globalThis
     bind(result.data);
     csrf.current = result.data.csrf; renewals++;
   }
-  return async function api(url, body, method = body !== undefined ? 'POST' : 'GET') {
+  // signal（可省略）：中止這個要求；重送時同樣有效，但不中止其他要求共用的 session 更新。
+  return async function api(url, body, method = body !== undefined ? 'POST' : 'GET', signal) {
     const json = body !== undefined ? JSON.stringify(body) : undefined, before = renewals;
-    let result = await send(url, method, json);
+    let result = await send(url, method, json, undefined, signal);
     if (result.data.renewSession) {
       if (renewals === before) await (renewing ??= (locks ? locks.request('session-renewal', renew) : renew()).finally(() => { renewing = null; }));
-      result = await send(url, method, json);
+      result = await send(url, method, json, undefined, signal);
     }
     const { response, data } = result;
     if (data.pairing) { onPairing(); throw new Error(data.error || '這個裝置尚未配對。'); } // 配對失效（換了配對碼）：回首頁顯示配對畫面

@@ -91,13 +91,14 @@ export function mealTimeContext(at) {
   return `用餐時間：週${'日一二三四五六'[at.getDay()]} ${pad(h)}:${pad(at.getMinutes())}（${period}時段）`;
 }
 
+// 額度與限流錯誤：再呼叫一次也一樣，搜尋那次遇到就不降級為估算（401 授權失效同樣處理）。
+const quotaError = error => [401, 402, 429].includes(error?.status) || /usage_limit|usage_unavailable|rate_limit|quota|credit balance/i.test(error?.message || '');
 // 整體服務錯誤（授權、額度、伺服器、連線）：其他項目也會遇到，整餐中止並直接回報（ADR 0002）。
 // 其餘只影響這一項（沒有可用估計、回覆格式或數值錯誤、拒絕、逾時、回覆中斷、這一項的要求不被接受），標為待填。
 export function serviceWide(error) {
   if (error?.timeout) return false;
-  if (error?.network || error?.modelGone || error instanceof TypeError) return true; // TypeError：fetch 連不上
-  if ([401, 402, 403, 404, 429].includes(error?.status) || error?.status >= 500) return true;
-  return /usage_limit|usage_unavailable|rate_limit|insufficient|quota|credit balance|overloaded|server_error|重新授權/i.test(error?.message || '');
+  if (error?.network || error?.modelGone || quotaError(error)) return true; // network：在發出要求的地方標記；解析回覆時的 TypeError 不算
+  return [403, 404].includes(error?.status) || error?.status >= 500 || /insufficient|overloaded|server_error|重新授權/i.test(error?.message || '');
 }
 
 export async function analyzeMeal({ text, photo, fallback = 'web', at, journal, infer, emit, signal }) {
@@ -210,7 +211,7 @@ export async function lookupItem({ item, fallback = 'web', journal, infer, emit,
       } else warnings.push(`「${item.name}」沒有可核對的網路資料，改用 LLM 估算。`);
     } catch (error) {
       check();
-      if (error.status === 401 || error.status === 429 || /usage_limit|usage_unavailable/.test(error.message)) throw error;
+      if (quotaError(error)) throw error;
       warnings.push(error.timeout ? `「${item.name}」搜尋逾時，改用 LLM 估算。` : `「${item.name}」搜尋未完成（可能是模型不支援搜尋），改用 LLM 估算。`);
     }
   }

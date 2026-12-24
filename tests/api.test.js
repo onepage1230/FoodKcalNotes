@@ -49,3 +49,14 @@ test('其他失敗都不更新也不重送：AI 服務未登入 401、配對 401
   const c = client({ ...renewed, '/api/meals': [() => Response.json({ error: '這個裝置尚未配對。', pairing: true }, { status: 401 })] });
   await assert.rejects(c.api('/api/meals', {}), /尚未配對/); assert.deepEqual(c.sent, ['POST /api/meals old', '配對畫面']);
 });
+test('中止訊號：原要求與換 session 後重送的要求都能中止；共用的 session 更新不受影響', async () => {
+  const stop = new AbortController(), seen = [];
+  const hang = signal => new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  let tries = 0;
+  const fetcher = async (url, { signal } = {}) => { seen.push([url, signal === stop.signal]);
+    if (url === '/') return new Response('<html>'); if (url === '/api/status') return ok({ csrf: 'new', journal: 'owner' });
+    if (!tries++) return missing(); setImmediate(() => stop.abort()); return Promise.race([hang(signal), new Promise(r => setTimeout(r, 200, ok({ late: true })))]); };
+  const api = createApi({ csrf: { current: 'old' }, onPairing() {}, fetcher, locks: null });
+  await assert.rejects(api('/api/estimate', {}, 'POST', stop.signal), { name: 'AbortError' });
+  assert.deepEqual(seen, [['/api/estimate', true], ['/', false], ['/api/status', false], ['/api/estimate', true]]);
+});
