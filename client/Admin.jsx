@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
+import { isUnresolved, unresolvedCount, kcalText } from './unresolved.js';
 
 const fmt = n => Math.round(n).toLocaleString('en-US');
 const energy = i => Math.round(i.grams * i.kcalPer100g / 100);
+const mealKcal = m => kcalText(m.kcal, unresolvedCount(m.items), m.items.length);
 const when = iso => iso ? new Date(iso).toLocaleString('zh-TW', { hour12: false }) : '—';
 const who = j => j.owner ? `你（${j.login || '本機'}）` : (j.login || '尚未記錄帳號（下次連線後顯示）');
 
@@ -21,10 +23,10 @@ export default function Admin({ api, onBack, onError, source, sourceDetails }) {
 
   if (meal) return <div className="screen">{nav(meal.day + ' · ' + meal.time, () => setMeal(null))}<div className="scroll page-pad">
     <p className="admin-owner">{who(current)} 的紀錄（唯讀）</p>
-    <h1>{meal.name}</h1><div className="detail-total">{fmt(meal.kcal)}<small> kcal</small></div>
+    <h1>{meal.name}</h1><div className="detail-total">{mealKcal(meal)}<small> kcal</small></div>
     {meal.photo && <img className="detail-photo" src={meal.photo} alt={meal.name} />}
     <div className="card">{meal.items.map((i, k) => <div className="detail-item" key={k}><div><b>{i.name}</b>{source(i)}</div>
-      <p>{i.grams}g × {i.kcalPer100g} kcal/100g <strong>{fmt(energy(i))} kcal</strong></p>{i.portionNote && <p className="muted tiny">{i.portionNote}</p>}{sourceDetails(i)}</div>)}</div>
+      <p>{i.grams}g {isUnresolved(i) ? <strong>待填</strong> : <>× {i.kcalPer100g} kcal/100g <strong>{fmt(energy(i))} kcal</strong></>}</p>{i.portionNote && <p className="muted tiny">{i.portionNote}</p>}{sourceDetails(i)}</div>)}</div>
   </div></div>;
 
   if (current) {
@@ -49,7 +51,7 @@ export default function Admin({ api, onBack, onError, source, sourceDetails }) {
         {!meals.length && <p className="muted">沒有餐點紀錄。</p>}
         {meals.map(m => { const head = m.day !== lastDay; lastDay = m.day; return <React.Fragment key={m.id}>
           {head && <h3 className="admin-day">{m.day}</h3>}
-          <button className="history-row" onClick={() => openMeal(m.id)}><small>{m.time}</small><span>{m.name}<br /><small className="muted">{m.items.map(i => i.name).join('、')}{m.hasPhoto ? ' · 有照片' : ''}</small></span><strong>{fmt(m.kcal)}</strong></button>
+          <button className="history-row" onClick={() => openMeal(m.id)}><small>{m.time}</small><span>{m.name}<br /><small className="muted">{m.items.map(i => i.name).join('、')}{m.hasPhoto ? ' · 有照片' : ''}</small></span><strong>{mealKcal(m)}</strong></button>
         </React.Fragment>; })}
         {current.stats.meals > current.meals.length && <p className="muted tiny">只顯示最近 {current.meals.length} 筆。</p>}
       </div>}

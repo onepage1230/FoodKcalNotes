@@ -51,15 +51,16 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
     const controller = new AbortController(); if (usesChatgpt(req)) running.add(controller);
     res?.on('close', () => controller.abort());
     let served = null; // 有任何一次由備援服務處理就記備援服務
-    const infer = async body => {
-      let last = null;
+    // cancel（可省略）：呼叫端自己的中止訊號（整餐分析遇到整體錯誤時），與使用者停止一樣不重試、不換服務。
+    const infer = async (body, cancel) => {
+      const stop = cancel ? AbortSignal.any([controller.signal, cancel]) : controller.signal; let last = null;
       for (const p of list) {
         try {
-          const result = await retryOnTimeout(signal => p.call(body, signal), controller.signal);
+          const result = await retryOnTimeout(signal => p.call(body, signal), stop);
           if (!served || served.id === primary) served = p;
           return result;
         } catch (error) {
-          if (controller.signal.aborted || !fallbackWorthy(error)) throw error;
+          if (stop.aborted || !fallbackWorthy(error)) throw error;
           last = error;
         }
       }
