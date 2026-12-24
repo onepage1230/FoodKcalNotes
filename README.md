@@ -160,7 +160,7 @@ ChatGPT 登入與 AI 服務設定只能在電腦上操作；手機可以記錄�
   - Synology 預設 `AllowTcpForwarding no`，需在 `/etc/ssh/sshd_config` **檔尾**加 `Match User <帳號>` 與 `AllowTcpForwarding yes`，先用 `sudo sshd -t` 檢查，再 `sudo synosystemctl restart sshd`。修改前先備份；DSM 更新或在介面改 SSH 設定時可能被覆寫。
   - sshd 重啟後，**既有的 SSH 連線仍沿用舊設定**，要關掉重連；本機 3000 若還被舊的 `ssh` 佔用，新的轉發會失敗（`lsof -nP -iTCP:3000 -sTCP:LISTEN` 檢查）。
   - 若 Mac 上有 Surge 等代理工具，連 127.0.0.1 出現怪狀時，用 `curl --noproxy '*'` 對照可以分辨是否被代理攔截。
-- 備份：`DATA_DIR` 內的 `meals.sqlite`（含 `-wal`、`-shm`）、明文的 `credentials.json` 與 `owner.token`（配對碼），備份目的地請選你信任的地方。不備份 `owner.token` 也可以，還原後會產生新的配對碼，裝置重新配對即可。
+- 備份：用外部工具每天複製 `DATA_DIR`，還原時只用裡面的 `backups/`。要備份哪些檔案、還原步驟見[資料位置與備份](#資料位置與備份)。
 
 ## 讓朋友使用
 
@@ -219,10 +219,46 @@ ChatGPT 登入與 AI 服務設定只能在電腦上操作；手機可以記錄�
   master.key                    加密主金鑰（僅 Windows，DPAPI 保護）
   owner.token                   擁有者配對碼（只在 OWNER_TOKEN=1 時產生）
   meals.sqlite                  日誌：餐點、照片、設定、背景工作、本機食物庫
+  friends/                      其他 Tailscale 身分的日誌
+  backups/                      每日快照：meals.sqlite 與 friends/ 的可還原複本
 ```
 
-- 「設定 → 匯出日誌與食物備份」下載 JSON（不含憑證）。完整備份請在服務停止後複製 `.sqlite` 檔（連同 `-wal`、`-shm`）。
+- 「設定 → 匯出日誌與食物備份」下載 JSON（不含憑證）。
+- 服務每天把每本日誌各拍一份快照到 `backups/`：啟動時若沒有快照或已滿 24 小時就先拍一次，之後每小時檢查。檢查通過才取代上一份；失敗時保留上一份，並在服務紀錄印出「日誌快照失敗」與原因。
+- **不要拿服務執行中複製的 `meals.sqlite` 來還原**：它和 `-wal` 不是同一瞬間複製的，資料庫可能損壞而沒有任何警告。快照是單一檔案，沒有這個問題。
+- 要備份的檔案：`backups/`、`credentials.json`、`owner.token`（有開啟配對時）。後兩個在 macOS／Linux 是明文，備份目的地請選你信任的地方。不備份它們也可以，還原後重新登入 AI 服務、重新配對裝置即可。備份整個資料夾也行；想省空間可排除最外層的 `meals.sqlite*` 與 `friends/`。
+- 快照每本只留最新一份，磁碟用量約為日誌的兩倍；較舊的版本要靠外部備份工具保留。
 - Windows 換電腦或換帳號後無法解開憑證：刪除 `credentials.json` 與 `master.key`，重新登入／設定 API key 即可，日誌不受影響。
+
+#### 從快照還原
+
+還原會用快照取代目前的日誌，快照之後的紀錄會消失。想保留目前的檔案，停止服務後先把它複製到別處。
+
+換新機器時，還原完成前不要啟動服務：服務會建立空的新日誌並拍成快照，最快在啟動當下就取代 `backups/` 的那一份。已經啟動過的話，改用外部備份裡的快照。
+
+**Docker**（在專案資料夾執行，`D` 改成 `.env` 的 `DATA_DIR`）：
+
+```sh
+D=/volume1/docker/foodkcal/journal
+sudo docker-compose stop
+sudo cp "$D/backups/meals.sqlite" "$D/meals.sqlite"
+sudo rm -f "$D/meals.sqlite-wal" "$D/meals.sqlite-shm"   # 舊的 -wal 會破壞還原的檔案，一定要刪
+sudo chown -R 1000:1000 "$D"
+sudo docker-compose up -d
+```
+
+**本機**（macOS／Linux；先在執行服務的視窗按 `Ctrl+C`）：
+
+```sh
+D=~/.my-chatgpt-local
+cp "$D/backups/meals.sqlite" "$D/meals.sqlite"
+rm -f "$D/meals.sqlite-wal" "$D/meals.sqlite-shm"
+npm start
+```
+
+Windows 做同樣的事：關閉服務，把 `backups\meals.sqlite` 複製到上一層取代舊檔，刪除 `meals.sqlite-wal` 與 `meals.sqlite-shm`（沒有就略過），再執行 `start.bat`。
+
+要還原其他身分的日誌，把三個檔名都換成 `friends/meals-<id>.sqlite`，步驟相同。
 
 ## 隱私
 

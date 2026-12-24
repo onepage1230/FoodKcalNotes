@@ -164,7 +164,7 @@ Notes:
   - Synology defaults to `AllowTcpForwarding no`. Append `Match User <account>` and `AllowTcpForwarding yes` at the **end** of `/etc/ssh/sshd_config`, check with `sudo sshd -t`, then `sudo synosystemctl restart sshd`. Back it up first; DSM updates or changing SSH settings in the UI may overwrite it.
   - After restarting sshd, **existing SSH sessions keep the old setting**: reconnect. If a stale `ssh` still holds local port 3000, the new forward fails (check with `lsof -nP -iTCP:3000 -sTCP:LISTEN`).
   - If a proxy tool such as Surge interferes with 127.0.0.1, compare against `curl --noproxy '*'` to tell whether the proxy is intercepting.
-- Backup: `meals.sqlite` (with `-wal`, `-shm`), the plaintext `credentials.json` and `owner.token` (pairing code) in `DATA_DIR`; choose a backup destination you trust. Skipping `owner.token` is fine: a restore generates a new code and devices simply pair again.
+- Backup: copy `DATA_DIR` daily with an external tool, and restore only from its `backups/` folder. For which files to back up and the restore steps, see [Data location and backups](#data-location-and-backups).
 
 ## Letting friends use it
 
@@ -223,12 +223,48 @@ Friends do not need to join your tailnet: use Tailscale [machine sharing](https:
   master.key                    加密主金鑰（僅 Windows，DPAPI 保護）
   owner.token                   擁有者配對碼（只在 OWNER_TOKEN=1 時產生）
   meals.sqlite                  日誌：餐點、照片、設定、背景工作、本機食物庫
+  friends/                      其他 Tailscale 身分的日誌
+  backups/                      每日快照：meals.sqlite 與 friends/ 的可還原複本
 ```
 
-On Windows the folder is `%USERPROFILE%\.my-chatgpt-local`, and it can be relocated with `MEAL_JOURNAL_DATA_DIR`. `credentials.json` holds the ChatGPT sign-in credentials and Claude API key; `master.key` is the encryption master key (Windows only, DPAPI-protected); `owner.token` is the owner pairing code (created only with `OWNER_TOKEN=1`); `meals.sqlite` is the journal: meals, photos, settings, background jobs, and the local food library.
+On Windows the folder is `%USERPROFILE%\.my-chatgpt-local`, and it can be relocated with `MEAL_JOURNAL_DATA_DIR`. `credentials.json` holds the ChatGPT sign-in credentials and Claude API key; `master.key` is the encryption master key (Windows only, DPAPI-protected); `owner.token` is the owner pairing code (created only with `OWNER_TOKEN=1`); `meals.sqlite` is the journal: meals, photos, settings, background jobs, and the local food library; `friends/` holds the journals of other Tailscale identities; `backups/` holds the daily snapshots, restorable copies of `meals.sqlite` and `friends/`.
 
-- 設定 → 匯出日誌與食物備份 (Settings → Export journal and food backup) downloads a JSON file (credentials not included). For a full backup, stop the service and copy the `.sqlite` file (along with `-wal` and `-shm`).
+- 設定 → 匯出日誌與食物備份 (Settings → Export journal and food backup) downloads a JSON file (credentials not included).
+- The service writes a daily snapshot of every journal to `backups/`. At startup it takes one if there is none or the last one is at least 24 hours old, and it checks again every hour. A new snapshot replaces the previous one only after it passes a check. If a snapshot fails, the previous one stays and the service log prints 日誌快照失敗 (journal snapshot failed) with the reason.
+- **Do not restore from a `meals.sqlite` that was copied while the service was running.** It and its `-wal` were not copied at the same instant, so the database can be corrupt without any warning. A snapshot is a single file and does not have this problem.
+- Files to back up: `backups/`, `credentials.json`, and `owner.token` (when pairing is on). The last two are plain text on macOS/Linux, so choose a backup destination you trust. You can also leave them out: after a restore, sign in to the AI services and pair your devices again. Backing up the whole folder works too; to save space, exclude the top-level `meals.sqlite*` and `friends/`.
+- Only the latest snapshot of each journal is kept, so disk use is about twice the size of the journals. Older versions are up to your external backup tool.
 - If credentials can't be decrypted on Windows after switching computers or user accounts: delete `credentials.json` and `master.key`, then sign in / set the API key again. The journal is unaffected.
+
+#### Restore from a snapshot
+
+A restore replaces the current journal with the snapshot, and anything recorded after the snapshot is lost. To keep the current file, copy it elsewhere after you stop the service.
+
+On a new machine, do not start the service before the restore is done: the service creates an empty journal and snapshots it, which can replace the copy in `backups/` as soon as it starts. If you have already started it, use the snapshot from your external backup.
+
+**Docker** (run in the project folder; set `D` to `DATA_DIR` from `.env`):
+
+```sh
+D=/volume1/docker/foodkcal/journal
+sudo docker-compose stop
+sudo cp "$D/backups/meals.sqlite" "$D/meals.sqlite"
+sudo rm -f "$D/meals.sqlite-wal" "$D/meals.sqlite-shm"   # required: an old -wal corrupts the restored file
+sudo chown -R 1000:1000 "$D"
+sudo docker-compose up -d
+```
+
+**Local run** (macOS/Linux; first press `Ctrl+C` in the window that runs the service):
+
+```sh
+D=~/.my-chatgpt-local
+cp "$D/backups/meals.sqlite" "$D/meals.sqlite"
+rm -f "$D/meals.sqlite-wal" "$D/meals.sqlite-shm"
+npm start
+```
+
+On Windows, do the same: close the service, copy `backups\meals.sqlite` one level up over the old file, delete `meals.sqlite-wal` and `meals.sqlite-shm` if they exist, then run `start.bat`.
+
+To restore another identity's journal, use `friends/meals-<id>.sqlite` in place of all three file names. The steps are the same.
 
 ## Privacy
 
