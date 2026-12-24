@@ -36,6 +36,11 @@ test('一項查不到：其他項目照留，這一項標為待填（名稱、�
     assert.equal(result.warnings.filter(w => w.includes('測試乙') && w.includes('待填')).length, 1, reason);
   }
 });
+test('先搜尋再估算都失敗：待填那項只有待填警告，不會同時說「改用 LLM 估算」', async t => {
+  const { warnings } = await run(t, names(2), food => answer({ kcalPer100g: food === '測試乙' ? null : 150 }), { fallback: 'web' });
+  const about = name => warnings.filter(w => w.includes(name));
+  assert.equal(about('測試乙').length, 1); assert.match(about('測試乙')[0], /待填/); assert.match(about('測試甲')[0], /改用 LLM 估算/);
+});
 test('待填項目不送去補估營養素；其他缺營養素的項目照常補估', async t => {
   const fills = []; const journal = createJournal(':memory:'); t.after(() => journal.close());
   journal.putFood({ name: '測試甲', kcalPer100g: 130, source: 'manual' });
