@@ -36,7 +36,7 @@ test('Claude：圖片轉 base64 區塊；搜尋錯誤不算已搜尋；refusal�
   const fake = client([{ stop_reason: 'end_turn', content: [{ type: 'web_search_tool_result', content: { type: 'web_search_tool_result_error', error_code: 'unavailable' } }, { type: 'text', text: '{}' }] }]);
   const out = await claudeInfer(fake, 'claude-sonnet-5-5')({ instructions: 'x', tools: [{ type: 'web_search' }], tool_choice: 'auto',
     input: [{ role: 'user', content: [{ type: 'input_text', text: '看圖' }, { type: 'input_image', image_url: 'data:image/png;base64,AAAA', detail: 'auto' }] }] });
-  assert.deepEqual(out, { text: '{}', citations: [], searched: false });
+  assert.deepEqual(out, { text: '{}', citations: [], searched: false, searchError: 'unavailable' });
   assert.deepEqual(fake.calls[0].params.messages[0].content[1], { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } });
   assert.doesNotMatch(fake.calls[0].params.system, /必須先使用/);
   const body = { instructions: 'x', input: [{ role: 'user', content: 'y' }] };

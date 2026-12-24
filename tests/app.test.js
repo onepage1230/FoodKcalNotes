@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
+import Anthropic from '@anthropic-ai/sdk';
 import { generateKeyPair, SignJWT } from 'jose';
 import { createApp, allowedModel, contentSecurityPolicy } from '../server/app.js';
 import { modelInfo } from './helpers/claude-models.js';
@@ -98,7 +99,7 @@ async function fixture(t, extra = {}) {
       await new Promise(resolve => setTimeout(resolve, 5));
     }
   };
-  return { request, analyze, pending, account, calls, origin, cookie, store, journal };
+  return { app, request, analyze, pending, account, calls, origin, cookie, store, journal };
 }
 // 自動保存的日期時間：工作建立時的伺服器本機時間。
 const localAt = iso => { const d = new Date(iso); const pad = n => String(n).padStart(2, '0');
@@ -2046,4 +2047,248 @@ test('改拍營養標示的工作記著條碼：重新整理後從工作紀錄�
 test('餐點含空的項目：回報 400，不是連線失敗', async t => {
   const f = await fixture(t); const response = await f.request('/api/meals', { name: '測試', day: '2026-10-02', time: '12:00', photo: '', items: [null] });
   assert.equal(response.status, 400); assert.match((await response.json()).error, /食物需要名稱/);
+});
+
+// 錯誤紀錄（ADR 0016）：攔截伺服器的所有輸出。lines() 去掉時間與行號（改程式就會變），其他原樣；格式不符的行會原封不動留著，比對時就會發現。
+function captureOutput(t) {
+  const out = [];
+  t.mock.method(process.stderr, 'write', chunk => { out.push(String(chunk)); return true; });
+  for (const name of ['log', 'info']) t.mock.method(console, name, (...args) => { out.push(args.join(' ') + '\n'); });
+  const raw = () => out.join('');
+  return { raw, lines: () => raw().split('\n').filter(Boolean).map(l => l.replace(/^\[錯誤\] \d{4}-\d\d-\d\d \d\d:\d\d:\d\d /, '').replace(/( at=server\/[\w-]+\.js):\d+$/, '$1')) };
+}
+const MODEL = 'gpt-5.6-terra', quiet = () => new Promise(resolve => setTimeout(resolve, 40)); // 等背景工作與中斷的要求收尾
+const listing = { models: [{ slug: MODEL, display_name: 'Test model', visibility: 'list' }] };
+// 假的 ChatGPT：模型清單正常，/responses 由 reply 決定。
+const chatgpt = reply => async (url, options) => url.endsWith('/models') ? Response.json(listing) : reply(JSON.parse(options.body), options);
+// 送出要求，伺服器開始呼叫 AI 後由前端中斷；回傳時伺服器端已收尾。
+async function abandon(f, path, body, started) {
+  const { csrf } = await (await f.request('/api/status')).json();
+  const req = httpRequest(f.origin + path, { method: 'POST', headers: { cookie: f.cookie, 'Content-Type': 'application/json', 'X-CSRF-Token': csrf } });
+  req.on('error', () => {}); req.end(JSON.stringify(body)); await started; req.destroy(); await quiet();
+}
+// 收到要求後一直不回覆，直到被中止；started 在第一次收到時完成。
+function hanging() { let begin; const started = new Promise(resolve => { begin = resolve; });
+  return { started, reply: (body, { signal }) => new Promise((resolve, reject) => { begin(); signal.addEventListener('abort', () => reject(signal.reason)); }) }; }
+
+test('錯誤紀錄：資料庫錯誤記一行路由樣式與 SQLite 代碼，畫面回應不變', async t => {
+  const f = await fixture(t), log = captureOutput(t);
+  f.journal.week = () => { throw Object.assign(new Error('database disk image is malformed'), { code: 'ERR_SQLITE_ERROR', errcode: 11 }); };
+  const res = await f.request('/api/journal?day=2026-01-01');
+  assert.deepEqual([res.status, await res.json()], [500, { error: '連線失敗，請檢查網路後重試。' }]);
+  assert.deepEqual(log.lines(), ['GET /api/journal type=Error status=500 code=ERR_SQLITE_ERROR:11 at=server/food-routes.js']);
+});
+test('錯誤紀錄：額度用完只記 AI 呼叫那一行，工作的錯誤訊息不變', async t => {
+  const f = await fixture(t), log = captureOutput(t); await f.request('/api/models'); f.calls.status = 429;
+  assert.equal((await f.analyze({ model: MODEL, text: '飯' })).error, 'OpenAI 要求失敗（HTTP 429 / usage_limit_reached）。請查看帳號用量或重試。');
+  assert.deepEqual(log.lines(), ['AI chatgpt gpt-5.6-terra type=Error status=429 code=usage_limit_reached at=server/app.js']);
+  const estimate = await f.request('/api/estimate', { model: MODEL, name: '飯' }); assert.equal(estimate.status, 429);
+  assert.equal(log.lines().length, 2);
+});
+test('錯誤紀錄：換備援服務成功也記下失敗的那一次', async t => {
+  const claude = claudeMock(); claude.catalog = [modelInfo('claude-haiku-5-5')]; const f = await fixture(t, { anthropicFactory: claude.factory });
+  f.journal.putFood({ name: '測試飯', kcalPer100g: 130, source: 'manual', ...FILL });
+  await providers(f, { providers: [{ id: 'chatgpt', enabled: true }, { id: 'claude', enabled: true }], claudeApiKey: 'sk-ant-test-fake-0000' });
+  await f.request('/api/models'); f.calls.status = 503; const log = captureOutput(t);
+  assert.equal((await f.analyze({ model: MODEL, text: '飯' })).status, 'done');
+  assert.deepEqual(log.lines(), ['AI chatgpt gpt-5.6-terra type=Error status=503 code=usage_limit_reached at=server/app.js']);
+});
+test('錯誤紀錄：Claude 連不上、額度用完、過載各自看得出原因', async t => {
+  let respond; const f = await fixture(t, { anthropicFactory: apiKey => new Anthropic({ apiKey, maxRetries: 0, fetch: async url => {
+    if (String(url).includes('/models')) return Response.json({ data: [modelInfo('claude-haiku-5-5')], has_more: false });
+    if (String(url).includes('count_tokens')) return Response.json({ input_tokens: 8 });
+    return respond(); } }) });
+  await providers(f, { providers: [{ id: 'claude', enabled: true }, { id: 'chatgpt', enabled: false }], claudeApiKey: 'sk-ant-test-fake-0000' });
+  const log = captureOutput(t), failure = type => ({ type: 'error', error: { type, message: 'x' } });
+  for (respond of [() => { throw new TypeError('fetch failed', { cause: Object.assign(new Error('x'), { code: 'ENOTFOUND' }) }); },
+    () => Response.json(failure('rate_limit_error'), { status: 429 }), () => Response.json(failure('overloaded_error'), { status: 529 })])
+    assert.equal((await f.analyze({ text: '飯' })).status, 'error');
+  assert.deepEqual(log.lines(), ['code=ENOTFOUND', 'status=429 code=rate_limit_error', 'status=529 code=overloaded_error'].map(s => `AI claude claude-haiku-5-5 type=Error ${s} at=server/claude.js`));
+});
+test('錯誤紀錄：單項待填、搜尋改為估算、補估營養素失敗各記一行，餐點照常保存', async t => {
+  const f = await fixture(t), log = captureOutput(t);
+  f.calls.reply = body => Array.isArray(body.input[0].content) ? JSON.stringify({ name: '合菜', items: [{ name: '甲菜', grams: 100 }, { name: '乙菜', grams: 100 }] }) : JSON.stringify(guess(JSON.parse(body.input[0].content).food === '乙菜' ? null : 100));
+  assert.equal((await f.analyze({ model: MODEL, text: '合菜', fallback: 'llm' })).status, 'done');
+  assert.deepEqual(log.lines(), ['單項待填 type=Error at=server/food-analysis.js']);
+  f.calls.reply = body => body.tools ? searchedReply('不是 JSON') : JSON.stringify(Array.isArray(body.input[0].content) ? { name: '餐', items: [{ name: '甲菜', grams: 100 }] } : guess(100));
+  assert.equal((await f.analyze({ model: MODEL, text: '甲菜', fallback: 'web' })).status, 'done');
+  assert.deepEqual(log.lines().slice(1), ['搜尋改為估算 type=Error at=server/food-analysis.js']);
+  f.journal.putFood({ name: '測試飯', kcalPer100g: 130, source: 'manual' }); f.calls.reply = body => isFillBody(body) ? '不是 JSON' : undefined;
+  assert.equal((await f.analyze({ model: MODEL, text: '飯' })).status, 'done');
+  assert.deepEqual(log.lines().slice(2), ['補估營養素 type=Error at=server/food-analysis.js']);
+});
+// 真的 Claude SDK，只換掉網路：models、message 收到要求時回傳 Response。
+const claudeHttp = ({ models = () => Response.json({ data: [modelInfo('claude-haiku-5-5')], has_more: false }), message }) => apiKey => new Anthropic({ apiKey, maxRetries: 0,
+  fetch: async (url, options) => String(url).includes('/models') ? models() : message(JSON.parse(options.body)) });
+const claudeOnly = f => { f.store.data.providers = [{ id: 'claude', enabled: true, model: '', apiKey: 'sk-ant-test-fake-0000' }, { id: 'chatgpt', enabled: false }]; };
+const NO_SOURCE = '「甲菜」沒有可核對的網路資料，改用 LLM 估算。', UNFINISHED = '「甲菜」搜尋未完成（可能是模型不支援搜尋），改用 LLM 估算。';
+const oneDish = body => Array.isArray(body.input[0].content) ? JSON.stringify({ name: '餐', items: [{ name: '甲菜', grams: 100 }] }) : JSON.stringify(guess(100));
+
+test('錯誤紀錄：ChatGPT 搜尋沒有完成時記下狀態，沒有狀態也看得出是搜尋沒有完成；畫面警告不變', async t => {
+  const f = await fixture(t), log = captureOutput(t), text = value => ({ type: 'message', content: [{ type: 'output_text', text: value }] }), dish = JSON.stringify(guess(100));
+  for (const [output, warning, line] of [
+    [[{ type: 'web_search_call', status: 'failed' }, text(dish)], NO_SOURCE, '搜尋沒有完成 type=Error code=failed at=server/food-analysis.js'],
+    [[text(dish)], NO_SOURCE, '搜尋沒有完成 type=Error at=server/food-analysis.js'],
+    [[{ type: 'web_search_call', status: 'failed' }, text('無法搜尋')], UNFINISHED, '搜尋沒有完成 type=Error code=failed at=server/food-analysis.js']]) {
+    f.calls.reply = body => body.tools ? output : oneDish(body); const before = log.lines().length;
+    const job = await f.analyze({ model: MODEL, text: '甲菜', fallback: 'web' });
+    assert.deepEqual([job.status, job.result.warnings, job.result.items[0].source], ['done', [warning], 'llm']); assert.deepEqual(log.lines().slice(before), [line]);
+  }
+});
+test('錯誤紀錄：Claude 搜尋沒有完成時記下 error_code；不是識別字的代碼不印', async t => {
+  let error_code; const f = await fixture(t, { anthropicFactory: claudeHttp({ message: body => Response.json({ type: 'message', role: 'assistant', stop_reason: 'end_turn', content: body.tools
+    ? [{ type: 'server_tool_use', id: 's1', name: 'web_search', input: { query: '甲菜' } }, { type: 'web_search_tool_result', tool_use_id: 's1', content: { type: 'web_search_tool_result_error', error_code } }, { type: 'text', text: JSON.stringify(guess(100)) }]
+    : [{ type: 'text', text: typeof body.messages[0].content === 'string' ? JSON.stringify(guess(100)) : oneDish({ input: body.messages }) }] }) }) });
+  claudeOnly(f); const log = captureOutput(t);
+  for (error_code of ['too_many_requests', '秘密食物 SecretFood']) assert.deepEqual((await f.analyze({ text: '甲菜', fallback: 'web' })).result.warnings, [NO_SOURCE]);
+  assert.deepEqual(log.lines(), ['搜尋沒有完成 type=Error code=too_many_requests at=server/food-analysis.js', '搜尋沒有完成 type=Error at=server/food-analysis.js']);
+  assert.doesNotMatch(log.raw(), /秘密|SecretFood/);
+});
+test('錯誤紀錄：有搜尋但沒有可核對的來源、判斷為同一種食物而沒有搜尋，都是正常結果，不記', async t => {
+  const f = await fixture(t), log = captureOutput(t);
+  f.calls.reply = body => body.tools ? searchedReply(guess(100)) : oneDish(body);
+  assert.deepEqual((await f.analyze({ model: MODEL, text: '甲菜', fallback: 'web' })).result.warnings, [NO_SOURCE]);
+  const id = f.journal.putFood({ name: '加多寶涼茶（含糖）', kcalPer100g: 34, source: 'manual', ...FILL });
+  f.calls.reply = body => body.tools ? JSON.stringify({ sameAs: id }) : JSON.stringify({ name: '餐', items: [{ name: '加多寶有糖罐裝涼茶', aliases: ['加多寶罐裝涼茶'], grams: 310 }] });
+  assert.equal((await f.analyze({ model: MODEL, text: '涼茶', fallback: 'web' })).result.items[0].foodId, id);
+  assert.deepEqual(log.lines(), []);
+});
+test('錯誤紀錄：背景工作的結果存不進資料庫時記一行；日誌已關閉（服務結束）不記', async t => {
+  const f = await fixture(t), log = captureOutput(t), update = f.journal.updateJob;
+  f.journal.putFood({ name: '測試飯', kcalPer100g: 130, source: 'manual', ...FILL });
+  for (const code of ['ERR_SQLITE_ERROR', 'ERR_INVALID_STATE']) {
+    f.journal.updateJob = (id, patch) => { if (patch.status) throw Object.assign(new Error('x'), { code }); return update(id, patch); };
+    await f.request('/api/analyze', { model: MODEL, text: '飯' }); await quiet();
+  }
+  assert.deepEqual(log.lines(), ['背景工作結果未存入 type=Error code=ERR_SQLITE_ERROR at=server/food-routes.js']);
+});
+test('錯誤紀錄：條碼服務連不上、逾時、非 2xx、內容不是 JSON 都看得出原因；自己設的查詢上限不記', async t => {
+  let reply; const f = await fixture(t, { barcodeFetcher: async () => reply() }), log = captureOutput(t); let n = 0;
+  const lookup = async () => { const res = await f.request(`/api/barcode/47100880000${n++ + 10}`); assert.deepEqual([res.status, await res.json()], [503, { error: '暫時無法查詢條碼資料庫，請稍後再試，或改用拍營養標示、手動新增。' }]); };
+  for (reply of [() => { throw new TypeError('fetch failed', { cause: Object.assign(new Error('x'), { code: 'ENOTFOUND' }) }); }, () => { throw new DOMException('x', 'TimeoutError'); },
+    () => new Response('busy', { status: 429 }), () => new Response('<html>')]) await lookup();
+  const expected = ['ENOTFOUND', 'TimeoutError', 'HTTP_429', 'SyntaxError'].map(code => `GET /api/barcode/:code type=Error status=503 code=${code} at=server/barcode.js`);
+  assert.deepEqual(log.lines(), expected);
+  reply = () => Response.json(OFF_OK); while (n < 10) await f.request(`/api/barcode/47100880000${n++ + 10}`);
+  await lookup(); assert.deepEqual(log.lines(), expected);
+});
+test('錯誤紀錄：兩種模型清單失敗都記，即使回給畫面的是 4xx', async t => {
+  const claude = claudeMock(); const f = await fixture(t, { anthropicFactory: claude.factory, fetcher: async () => Response.json({ error: { code: 'token_revoked' } }, { status: 401 }) });
+  f.store.data.providers = [{ id: 'claude', enabled: true, model: '', apiKey: 'sk-ant-test-fake-0000' }]; const log = captureOutput(t);
+  assert.equal((await f.request('/api/models')).status, 401);
+  assert.deepEqual(log.lines(), ['AI chatgpt 模型清單 type=Error status=401 code=token_revoked at=server/app.js']);
+  assert.equal((await f.request('/api/providers')).status, 200);
+  assert.deepEqual(log.lines().slice(1), ['AI claude 模型清單 type=Error at=server/claude.js']);
+});
+test('錯誤紀錄：Claude 模型清單失敗記下服務的錯誤代碼（真的 SDK 錯誤），上游原文不出現在紀錄與畫面', async t => {
+  const upstream = `秘密原文 SecretText\n    at x (${new URL('../', import.meta.url).href}server/fake.js:1:1)`, failure = type => ({ type: 'error', error: { type, message: upstream } });
+  const log = captureOutput(t), at = 'at=server/claude.js';
+  for (const [models, line] of [[() => Response.json(failure('rate_limit_error'), { status: 429 }), `status=429 code=rate_limit_error ${at}`], [() => Response.json(failure('authentication_error'), { status: 401 }), `status=401 code=authentication_error ${at}`],
+    [() => Response.json(failure(upstream), { status: 500 }), `status=500 ${at}`], [() => { throw new TypeError('fetch failed', { cause: Object.assign(new Error(upstream), { code: 'ENOTFOUND' }) }); }, `code=ENOTFOUND ${at}`]]) {
+    const f = await fixture(t, { anthropicFactory: claudeHttp({ models }) }), before = log.lines().length; claudeOnly(f);
+    const res = await f.request('/api/providers'); assert.equal(res.status, 200); assert.doesNotMatch(await res.text(), /秘密|SecretText/);
+    assert.deepEqual(log.lines().slice(before), [`AI claude 模型清單 type=Error ${line}`]);
+  }
+  assert.doesNotMatch(log.raw(), /秘密|SecretText|fake\.js/);
+});
+test('錯誤紀錄：ChatGPT 登入在本機就判定過期時不記（開啟首頁會提示重新授權），換 Claude 照常完成', async t => {
+  const claude = claudeMock(); claude.catalog = [modelInfo('claude-haiku-5-5')]; const f = await fixture(t, { anthropicFactory: claude.factory }), log = captureOutput(t);
+  f.journal.putFood({ name: '測試飯', kcalPer100g: 130, source: 'manual', ...FILL }); delete f.account.refresh_token;
+  f.store.data.providers = [{ id: 'chatgpt', enabled: true }, { id: 'claude', enabled: true, model: '', apiKey: 'sk-ant-test-fake-0000' }];
+  const res = await f.request('/api/models'); assert.deepEqual([res.status, await res.json()], [401, { error: '登入已過期，請重新授權。' }]); // 首頁載入時會呼叫，並顯示這句
+  const job = await f.analyze({ model: MODEL, text: '飯' }); assert.deepEqual([job.status, job.result.servedBy.provider], ['done', 'claude']);
+  assert.deepEqual(log.lines(), []);
+});
+test('錯誤紀錄：預期中的 4xx 不記', async t => {
+  const claude = claudeMock(), refused = Object.assign(new Error('401'), { status: 401 }); claude.keyError = refused;
+  const f = await fixture(t, { barcodeFetcher: offFetcher(), anthropicFactory: key => { const client = claude.factory(key); client.beta.models.list = async function* () { throw refused; }; return client; } }), log = captureOutput(t);
+  const { csrf } = await (await f.request('/api/status')).json();
+  const broken = await fetch(f.origin + '/api/meals', { method: 'POST', headers: { cookie: f.cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' }, body: '{"name":' });
+  const statuses = [broken.status]; for (const [path, body, extra] of [['/api/analyze', { text: '' }], ['/api/meals', { items: [null] }], ['/api/meals/none'], ['/api/barcode/abc'], ['/api/journal', null, { Origin: 'https://evil.invalid' }],
+    ['/api/logout', {}, { 'X-CSRF-Token': 'wrong' }], ['/api/providers', { providers: [{ id: 'claude', enabled: true }], claudeApiKey: 'sk-ant-typo' }]]) statuses.push((await f.request(path, body, extra)).status);
+  assert.deepEqual(statuses, [400, 400, 400, 404, 400, 403, 403, 400]); assert.deepEqual(log.lines(), []);
+});
+test('錯誤紀錄：使用者停止不記（關掉頁面、登出、刪除工作），登出時畫面回應不變', async t => {
+  for (const [path, body] of [['/api/estimate', { model: MODEL, name: '飯' }], [`/api/barcode/${BARCODE}/ai`, { model: MODEL }]]) {
+    const wait = hanging(), f = await fixture(t, { fetcher: chatgpt(wait.reply) }), log = captureOutput(t);
+    await abandon(f, path, body, wait.started); assert.deepEqual(log.lines(), []); t.mock.restoreAll();
+  }
+  // 中止的同時服務剛好回了別的錯誤，仍是使用者停止。
+  const race = hanging(), g = await fixture(t, { fetcher: chatgpt((body, options) => race.reply(body, options).catch(() => { throw new Error('socket closed'); })) }), log = captureOutput(t);
+  const estimate = g.request('/api/estimate', { model: MODEL, name: '飯' }); await race.started; await g.request('/api/logout', {});
+  const res = await estimate; assert.deepEqual([res.status, await res.json()], [500, { error: '連線失敗，請檢查網路後重試。' }]);
+  const job = hanging(), h = await fixture(t, { fetcher: chatgpt(job.reply) });
+  const { id } = await (await h.request('/api/analyze', { model: MODEL, text: '飯' })).json(); await job.started; await h.request('/api/jobs/' + id, null, { method: 'DELETE' }); await quiet();
+  assert.deepEqual(log.lines(), []);
+});
+test('錯誤紀錄：重新查詢期間使用者改掉或刪除那一項，不是錯誤', async t => {
+  const f = await fixture(t), log = captureOutput(t); f.calls.reply = () => JSON.stringify(guess(80));
+  const meal = await (await f.request('/api/meals', { name: '餐', day: '2026-10-02', time: '12:00', photo: '', items: [{ name: '甲', grams: 100, kcalPer100g: 1 }, { name: '乙', grams: 100, kcalPer100g: 1 }] })).json();
+  const read = f.journal.meal; let calls = 0; const later = change => { calls = 0; f.journal.meal = id => { const m = read(id); return calls++ ? { ...m, items: change(m.items) } : m; }; };
+  const relookup = () => f.analyze({ model: MODEL, fallback: 'llm', mealId: meal.id, itemId: meal.items[0].id, name: '丙' }, undefined, '/api/jobs/relookup');
+  later(items => items.slice(1)); assert.equal((await relookup()).error, '品項已被刪除。');
+  later(items => items.map(i => ({ ...i, name: '改過', kcalPer100g: 55 }))); assert.match((await relookup()).error, /在查詢期間已修改/);
+  assert.deepEqual(log.lines().filter(l => !l.startsWith('補估營養素')), []);
+});
+test('錯誤紀錄：AI 逾時只記一行並標明 timeout，畫面顯示的逾時訊息不變', async t => {
+  const f = await fixture(t, { fetcher: chatgpt(hanging().reply) }); await f.request('/api/models');
+  const real = AbortSignal.timeout; t.mock.method(AbortSignal, 'timeout', ms => real.call(AbortSignal, ms === 150000 ? 10 : ms)); const log = captureOutput(t);
+  for (const [path, body, message] of [['/api/estimate', { name: '飯' }, '估算逾時，請重試或手動填寫。'], [`/api/barcode/${BARCODE}/ai`, {}, '查詢逾時，請重試或改用拍營養標示、手動新增。']]) {
+    const res = await f.request(path, { model: MODEL, ...body }); assert.deepEqual([res.status, await res.json()], [500, { error: message }]);
+  }
+  assert.equal((await f.analyze({ model: MODEL, text: '飯' })).error, '分析逾時，請重試。');
+  assert.deepEqual(log.lines(), Array(3).fill('AI chatgpt gpt-5.6-terra type=timeout at=server/food-routes.js'));
+});
+test('錯誤紀錄：登入取消、逾時、狀態不符不記；OpenAI 回報錯誤或換取憑證失敗才記', async t => {
+  let failure; const f = await fixture(t, { oauth: createOAuth(async url => String(url).endsWith('openid-configuration')
+    ? Response.json({ issuer: ISSUER, authorization_endpoint: ISSUER + '/a', token_endpoint: ISSUER + '/t', jwks_uri: ISSUER + '/j' }) : failure()) }), log = captureOutput(t);
+  const login = async (query, change = () => {}) => { await f.request('/auth/chatgpt', { client_id: 'oaiapp_test' }); const [state, tx] = [...f.pending].at(-1); change(tx);
+    assert.equal((await f.request(`/auth/callback?state=${state}&${query}`)).headers.get('location'), '/?login_error=1'); return (await (await f.request('/api/status')).json()).loginError; };
+  assert.equal(await login('error=access_denied'), '登入或授權已取消，請重試。');
+  assert.equal(await login('code=x', tx => { tx.expiresAt = 0; }), '登入逾時，請重新登入。');
+  await f.request('/auth/callback?state=other&code=x');
+  assert.deepEqual(log.lines(), []);
+  assert.equal(await login('error=server_error'), '登入或授權已取消，請重試。');
+  failure = () => Response.json({ error: 'invalid_grant' }, { status: 400 }); await login('code=x');
+  failure = () => new Response('', { status: 503 }); assert.equal(await login('code=x'), 'OpenAI 登入失敗（HTTP 503）；請重新授權。');
+  assert.deepEqual(log.lines(), ['ChatGPT 登入 type=Error at=server/app.js', 'ChatGPT 登入 type=Error code=invalid_grant at=server/oauth.js', 'ChatGPT 登入 type=Error code=HTTP_503 at=server/oauth.js']);
+});
+test('錯誤紀錄：回應送出一部分後才出錯，只記一行，不印出錯誤原文', async t => {
+  const f = await fixture(t), log = captureOutput(t);
+  f.journal.exportData = () => ({ toJSON() { throw new Error('秘密食物'); } }); assert.equal((await f.request('/api/export')).status, 500);
+  t.mock.method(f.app.response, 'json', function () { this.write('{'); throw new Error('秘密食物'); });
+  await assert.rejects(f.request('/api/foods')); await quiet();
+  assert.deepEqual(log.lines(), ['GET /api/export type=Error status=500 at=server/food-routes.js', 'GET /api/foods type=Error status=500 at=server/food-routes.js']);
+});
+test('錯誤紀錄：模型名稱或服務回傳的代碼含換行，也不能多出一行或偽造欄位', async t => {
+  const fake = 'claude-x\n[錯誤] 2099-01-01 00:00:00 偽造 status=200', claude = claudeMock(); claude.catalog = [modelInfo(fake)]; claude.error = Object.assign(new Error('x'), { status: 500, error: { error: { type: fake } } });
+  const f = await fixture(t, { anthropicFactory: claude.factory, fetcher: chatgpt(() => Response.json({ error: { code: fake } }, { status: 500 })) });
+  f.store.data.providers = [{ id: 'chatgpt', enabled: true }, { id: 'claude', enabled: true, model: fake, apiKey: 'sk-ant-test-fake-0000' }]; const log = captureOutput(t);
+  assert.equal((await f.analyze({ model: MODEL, text: '飯' })).status, 'error');
+  const lines = log.raw().split('\n').filter(Boolean); assert.equal(lines.length, 2);
+  for (const line of lines) { assert.equal(line.lastIndexOf('[錯誤]'), 0); assert.deepEqual(line.match(/status=\d+/g), ['status=500']); }
+});
+test('錯誤紀錄：任何輸出都不含食物名稱、描述、AI 回覆、登入名稱、帳號、金鑰、token、條碼、查詢字串與照片', async t => {
+  const SECRET = { food: '秘密食物', ascii: 'SecretFood', text: '秘密描述', reply: '秘密回覆', login: 'secret-login@example.com', email: 'secret-mail@example.com', key: 'sk-ant-secret-key-0000', token: 'secret-access-token', code: '4719999999993', query: 'secretquery', photo: 'U0VDUkVU' };
+  const all = Object.values(SECRET).join(' '), leaky = extra => Object.assign(new Error(all + `\n    at ${SECRET.ascii} (file:///app/server/${SECRET.ascii}.js:1:1)`), extra);
+  const claude = claudeMock(); claude.error = leaky({ status: 500, error: { error: { type: all, message: all } } });
+  const f = await fixture(t, { anthropicFactory: claude.factory, chatgptShared: true, friendsDailyLimit: 0, barcodeFetcher: async url => { throw leaky({ cause: leaky({ code: String(url) }) }); },
+    fetcher: async (url, options) => { if (url.endsWith('/models')) return Response.json(listing); const body = JSON.parse(options.body);
+      return body.instructions.includes('食物辨識器') ? new Response('data: ' + JSON.stringify({ type: 'response.completed', response: { output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify({ name: SECRET.food, items: [{ name: SECRET.food, aliases: [SECRET.ascii], grams: 100 }, { name: '測試飯', grams: 100 }] }) }] }] } }) + '\n\n')
+        : ['text', 'searched'].includes(f.mode) ? new Response('data: ' + JSON.stringify({ type: 'response.completed', response: { output: [{ type: 'web_search_call', status: f.mode === 'searched' ? 'completed' : all }, { type: 'message', content: [{ type: 'output_text', text: SECRET.reply + all }] }] } }) + '\n\n')
+          : f.mode === 'sse' ? new Response(`data: ${all}\n\n`) : Response.json({ error: { code: all, message: all } }, { status: 500 }); } });
+  Object.assign(f.account, { access_token: SECRET.token, expiresAt: Date.now() + 3600_000, email: SECRET.email, name: SECRET.login });
+  f.store.data.providers = [{ id: 'chatgpt', enabled: true }, { id: 'claude', enabled: true, model: '', apiKey: SECRET.key }];
+  const friend = { Host: 'pc.example.ts.net', Origin: 'https://pc.example.ts.net', 'Tailscale-User-Login': SECRET.login }, log = captureOutput(t);
+  for (const extra of [undefined, friend]) for (f.mode of ['text', 'searched', 'sse', 'status']) for (const fallback of ['llm', 'web']) {
+    await f.analyze({ model: MODEL, text: SECRET.text, photo: `data:image/jpeg;base64,${SECRET.photo}`, fallback }, extra);
+    await f.request('/api/estimate', { model: MODEL, name: SECRET.food, fallback }, extra);
+  }
+  await f.request(`/api/barcode/${SECRET.code}?q=${SECRET.query}`); await f.request(`/api/barcode/${SECRET.code}/ai?q=${SECRET.query}`, { model: MODEL });
+  f.journal.week = f.journal.foods = () => { throw leaky({ code: all, name: all }); };
+  await f.request(`/api/journal?day=2026-01-01&x=${SECRET.query}`); await f.request(`/api/foods?q=${SECRET.query}`);
+  await f.request('/auth/chatgpt', {}); await f.request(`/auth/callback?state=${[...f.pending.keys()].at(-1)}&error=${SECRET.query}&error_description=${SECRET.query}`);
+  await quiet(); const raw = log.raw(); assert.ok(log.lines().length > 20, raw);
+  for (const start of ['AI chatgpt', 'AI claude', '單項待填', '搜尋改為估算', '搜尋沒有完成', 'GET /api/barcode/:code', 'GET /api/journal', 'GET /api/foods', 'ChatGPT 登入']) assert.ok(log.lines().some(l => l.startsWith(start)), `沒有觸發：${start}`);
+  for (const [name, value] of Object.entries(SECRET)) assert.ok(!raw.includes(value), `洩漏 ${name}`);
 });

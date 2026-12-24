@@ -148,7 +148,7 @@ ChatGPT 登入與 AI 服務設定只能在電腦上操作；手機可以記錄�
 3. 配對（Docker 版預設 `OWNER_TOKEN=1`，見上方「擁有者配對」）：
    - **手機**：開 `sudo docker-compose logs foodkcal` 印出的 `https://…ts.net…/?pair=…` 網址；或開 ts.net 網址後，在配對畫面貼上配對碼。加入主畫面的 App 若又出現配對畫面，在 App 裡再貼一次。
    - **電腦**（經 SSH 隧道，見下方）：開 `http://127.0.0.1:3000/?pair=…`，或在配對畫面貼上配對碼。
-   - 配對碼也可以用 `sudo cat <DATA_DIR>/owner.token` 讀取。能讀 Docker 紀錄（`docker logs`）或資料夾的 NAS 管理員都看得到配對碼。
+   - 配對碼也可以用 `sudo cat <DATA_DIR>/owner.token` 讀取。能讀 Docker 紀錄（`docker logs`）或資料夾的 NAS 管理員都看得到配對碼。紀錄寫滿後會刪掉最舊的內容，找不到啟動訊息時用這個方法。
 4. 更新：`git pull && sudo docker-compose up -d --build`。配對碼不變，已配對的裝置不用重新配對。從沒有配對功能的舊版更新後，每個裝置第一次開啟會出現配對畫面，照第 3 步配對即可。要關閉配對，在 `.env` 設 `OWNER_TOKEN=0`（留空仍是開啟）。
 
 注意事項：
@@ -161,6 +161,19 @@ ChatGPT 登入與 AI 服務設定只能在電腦上操作；手機可以記錄�
   - sshd 重啟後，**既有的 SSH 連線仍沿用舊設定**，要關掉重連；本機 3000 若還被舊的 `ssh` 佔用，新的轉發會失敗（`lsof -nP -iTCP:3000 -sTCP:LISTEN` 檢查）。
   - 若 Mac 上有 Surge 等代理工具，連 127.0.0.1 出現怪狀時，用 `curl --noproxy '*'` 對照可以分辨是否被代理攔截。
 - 備份：用外部工具每天複製 `DATA_DIR`，還原時只用裡面的 `backups/`。要備份哪些檔案、還原步驟見[資料位置與備份](#資料位置與備份)。
+
+### 查看錯誤紀錄
+
+服務出錯時，每個錯誤在紀錄裡佔一行。Docker 版執行 `sudo docker-compose logs foodkcal 2>&1 | grep '錯誤'`；用 `npm start` 或 `start.bat` 啟動時，直接顯示在終端機。
+
+```text
+[錯誤] 2026-12-24 20:10:01 AI chatgpt gpt-5.6-terra type=Error status=429 code=usage_limit_reached at=server/app.js:261
+```
+
+- **欄位**：時間、出錯的功能（這裡是呼叫 ChatGPT），接著是 `type` 錯誤類型、`status` HTTP 狀態碼、`code` 錯誤代碼、`at` 程式位置。沒有的欄位會省略。`type=timeout` 是 AI 逾時；`code=ERR_SQLITE_ERROR:11` 是資料庫損壞，`:13` 是磁碟已滿。
+- **會記的例子**：AI 呼叫失敗（換備援服務後成功也會記）、某一項食物查不到而待填、網路搜尋沒有完成而改用估算、條碼資料庫連不上、資料庫錯誤。
+- **不記個人內容**：這些行不含錯誤訊息原文、食物名稱、描述、照片、帳號、金鑰與條碼號碼。輸入錯誤、自己按停止或取消登入，以及有搜尋但查不到可用的來源，也不記。啟動訊息仍會印出配對碼，把整份紀錄貼給別人前要先刪掉。
+- **保留多久**：`docker-compose.yml` 限制紀錄最多約 30 MB，滿了就刪最舊的。重新建立容器（包含每次更新）後，舊紀錄會消失；只是重新啟動則會保留。這個設定要重新建立容器才會生效：`sudo docker-compose up -d`。群暉 DSM 介面的「日誌」分頁可能因此不再顯示內容（尚未驗證），請改用上面的指令。
 
 ## 讓朋友使用
 

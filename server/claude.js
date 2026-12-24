@@ -21,9 +21,11 @@ const usable = m => { const c = m.capabilities; return m.lifecycle === 'active' 
 // capabilities.code_execution 代表模型能讓程式碼呼叫其他工具，也就是 web search 的動態過濾。
 export async function listClaudeModels(client) {
   const list = [];
-  for await (const m of client.beta.models.list({ limit: 1000, betas: [FALLBACK_BETA] }, { timeout: 15000, maxRetries: 0 })) // 最多等 15 秒，不重試
-    if (usable(m)) list.push({ slug: m.id, display_name: m.display_name || m.id, line: m.line || null,
-      dynamicSearch: ok(m.capabilities.code_execution), fallback: (m.allowed_fallback_models || []).length > 0 });
+  try {
+    for await (const m of client.beta.models.list({ limit: 1000, betas: [FALLBACK_BETA] }, { timeout: 15000, maxRetries: 0 })) // 最多等 15 秒，不重試
+      if (usable(m)) list.push({ slug: m.id, display_name: m.display_name || m.id, line: m.line || null,
+        dynamicSearch: ok(m.capabilities.code_execution), fallback: (m.allowed_fallback_models || []).length > 0 });
+  } catch (error) { throw mapError(error); }
   return list;
 }
 const seedFeatures = model => SEED_CLAUDE_MODELS.find(m => m.slug === model) || {};
@@ -31,7 +33,7 @@ export const webSearchTool = dynamic => ({ type: dynamic ? 'web_search_20260209'
 
 export const createClaudeClient = apiKey => new Anthropic({ apiKey, maxRetries: 1 });
 
-// 把 Responses 風格的 infer body 轉成 Messages API；回傳 { text, citations, searched }，與 ChatGPT 路徑相同。
+// 把 Responses 風格的 infer body 轉成 Messages API；回傳 { text, citations, searched, searchError }，與 ChatGPT 路徑相同。
 // features 來自模型清單（dynamicSearch、fallback）；未知模型兩者皆關，用最保守的參數。
 export function claudeInfer(client, model, { dynamicSearch = false, fallback = false } = seedFeatures(model)) {
   return async ({ instructions, input, tools, tool_choice, schema }, signal) => {
@@ -62,7 +64,8 @@ export function claudeInfer(client, model, { dynamicSearch = false, fallback = f
       .filter(c => c.type === 'web_search_result_location' && safeUrl(c.url))
       .map(c => ({ url: safeUrl(c.url), title: c.title || c.url }));
     const searched = blocks.some(b => b.type === 'web_search_tool_result' && Array.isArray(b.content));
-    return { text: texts.map(b => b.text).join(''), citations, searched };
+    const searchError = blocks.find(b => b.content?.error_code)?.content.error_code; // 工具結果的錯誤代碼，只供錯誤紀錄使用
+    return { text: texts.map(b => b.text).join(''), citations, searched, searchError };
   };
 }
 
@@ -87,13 +90,13 @@ function part(p) {
 // SDK 錯誤轉成中文訊息並保留 status；中止交給呼叫端（逾時重試依 signal 判斷）。
 function mapError(error) {
   if (error instanceof Anthropic.APIUserAbortError) return error;
-  if (error instanceof Anthropic.APIConnectionError) return Object.assign(new Error('Claude 連線失敗，請檢查網路後重試。'), { network: true });
+  if (error instanceof Anthropic.APIConnectionError) return Object.assign(new Error('Claude 連線失敗，請檢查網路後重試。', { cause: error }), { network: true });
   if (typeof error?.status === 'number') {
     // 附上 API 自己的簡短說明（最多 200 字，遮蔽任何像金鑰的字串）。
     const detail = typeof error.error?.error?.message === 'string' ? redactKey(error.error.error.message).slice(0, 200) : '';
     const hint = [401, 403].includes(error.status) ? '請檢查 API key。' : error.status === 400 ? '' : '請查看帳號用量或重試。';
     return Object.assign(new Error(`Claude 要求失敗（HTTP ${error.status}）${detail ? `：${detail}${hint && ` ${hint}`}` : `。${hint || '要求格式不符。'}`}`),
-      { status: error.status });
+      { status: error.status, code: error.error?.error?.type });
   }
   return asNetwork(error); // SDK 只包裝取得回應前的連線錯誤；回應內容讀到一半斷線時是原本的 TypeError
 }

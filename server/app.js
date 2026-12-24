@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createOAuth, markNetwork, markBody, createTransaction, random, RESOURCE, ISSUER } from './oauth.js';
 import { attachFoodRoutes, fallbackWorthy } from './food-routes.js';
 import { createBarcodeLookup } from './barcode.js';
+import { logError, expected } from './error-log.js';
 import { collectResponse } from './food-analysis.js';
 import { SEED_CLAUDE_MODELS, defaultClaudeModel, listClaudeModels, claudeInfer, createClaudeClient, validateClaudeKey } from './claude.js';
 
@@ -172,12 +173,13 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   // 只有每把金鑰的第一次查詢要等結果（並行要求共用同一次查詢）；之後從未取得非空清單的，在背景重試期間直接用種子清單。
   // 金鑰被換掉、清除或驗證失敗時刪除它的項目。
   const claudeCatalogs = new Map();
-  function claudeModels(apiKey) {
+  // checking：正在驗證使用者剛輸入的金鑰，金鑰無效由畫面回報，不記錄。
+  function claudeModels(apiKey, checking = false) {
     if (!apiKey) return Promise.resolve(SEED_CLAUDE_MODELS);
     let entry = claudeCatalogs.get(apiKey); if (!entry) claudeCatalogs.set(apiKey, entry = { until: 0, list: null, pending: null, tried: false });
     if (entry.until <= now().getTime() && !entry.pending)
       entry.pending = listClaudeModels(anthropicFactory(apiKey)).then(list => { if (list.length) entry.list = list; entry.until = now().getTime() + 600000; },
-        () => { entry.until = now().getTime() + 60000; }).finally(() => { entry.pending = null; entry.tried = true; });
+        error => { if (!(checking && [401, 403].includes(error?.status))) logError('AI claude 模型清單', error); entry.until = now().getTime() + 60000; }).finally(() => { entry.pending = null; entry.tried = true; });
     return entry.list || entry.tried ? Promise.resolve(entry.list || SEED_CLAUDE_MODELS) : entry.pending.then(() => entry.list || SEED_CLAUDE_MODELS);
   }
   // 保存的模型 → 實際使用的模型與能力旗標；不在清單的（例如已淘汰）沿用名稱、旗標全關。
@@ -231,7 +233,7 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   }
   async function ensureToken(account) {
     if (account.expiresAt > Date.now() + 30000) return account.access_token;
-    if (!account.refresh_token) throw Object.assign(new Error('登入已過期，請重新授權。'), { status: 401 });
+    if (!account.refresh_token) throw expected(Object.assign(new Error('登入已過期，請重新授權。'), { status: 401 })); // 本機判定，開啟首頁時會提示
     // Step 2：同一帳號只執行一次 refresh，避免旋轉憑證互相覆寫。
     if (!refreshing.has(account.client_id)) {
       refreshing.set(account.client_id, (async () => {
@@ -256,11 +258,12 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       const code = body.error?.code || 'request_failed';
-      throw Object.assign(new Error(`OpenAI 要求失敗（HTTP ${response.status} / ${code}）。${response.status === 401 ? '請重新授權。' : '請查看帳號用量或重試。'}`), { status: response.status });
+      throw Object.assign(new Error(`OpenAI 要求失敗（HTTP ${response.status} / ${code}）。${response.status === 401 ? '請重新授權。' : '請查看帳號用量或重試。'}`), { status: response.status, code });
     }
     return response;
   }
-  async function models(account) {
+  const models = account => fetchModels(account).catch(error => { logError('AI chatgpt 模型清單', error); throw error; });
+  async function fetchModels(account) {
     if (catalog?.id === account.client_id && catalog.until > Date.now()) return catalog.models;
     const result = await (await api(account, '/models', { signal: AbortSignal.timeout(30000) })).json();
     if (!Array.isArray(result.models)) throw new Error('模型清單格式不符官方 OAuth 規格。');
@@ -330,17 +333,17 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
       const state = req.query.state;
       const tx = typeof state === 'string' ? pending.get(state) : null;
       // 拒絕錯誤瀏覽器 cookie；不消耗其他瀏覽器的正常交易。
-      if (!tx || tx.sessionId !== req.localSession?.id) throw new Error('登入狀態不符，請從首頁重新登入。');
+      if (!tx || tx.sessionId !== req.localSession?.id) throw expected(new Error('登入狀態不符，請從首頁重新登入。'));
       pending.delete(state);
-      if (tx.expiresAt < Date.now()) throw new Error('登入逾時，請重新登入。');
-      if (req.query.error) throw new Error('登入或授權已取消，請重試。');
+      if (tx.expiresAt < Date.now()) throw expected(new Error('登入逾時，請重新登入。'));
+      if (req.query.error) { const error = new Error('登入或授權已取消，請重試。'); throw req.query.error === 'access_denied' ? expected(error) : error; } // access_denied：使用者按取消
       const clientId = req.query.client_id || tx.clientId;
       if (typeof clientId !== 'string' || !clientId || clientId === 'dynamic_agent_client' ||
         (tx.clientId && tx.clientId !== clientId)) throw new Error('OpenAI 未回傳相符的 client ID。');
       if (typeof req.query.code !== 'string') throw new Error('缺少登入授權碼。');
       const tokens = await oauth.exchange(req.query.code, clientId, tx);
       const identity = await oauth.verify(tokens.id_token, clientId, tx.nonce);
-      if (tx.epoch !== authEpoch) throw new Error('此登入已取消，請重新登入。');
+      if (tx.epoch !== authEpoch) throw expected(new Error('此登入已取消，請重新登入。'));
       const existing = store.data.accounts.find(a => a.client_id === clientId);
       if (existing && existing.subject !== identity.sub) throw new Error('登入身分與保存的帳號不符。');
       if (tx.clientId && !existing) throw new Error('找不到原始帳號註冊。');
@@ -354,6 +357,7 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
       if (req.localSession) delete req.localSession.loginError;
       res.redirect(303, '/?login=success');
     } catch (error) {
+      logError('ChatGPT 登入', error);
       // 不把 code、token 或上游原始回應放入網址或畫面。訊息存在 session、由 /api/status 取回，
       // 網址只帶旗標：避免任何人以 /?login_error=任意文字 的連結在畫面上顯示假訊息。
       const message = error.message.startsWith('OpenAI') || error.message.match(/[\u4e00-\u9fff]/) ? error.message : '登入驗證失敗，請重新登入。';
@@ -402,7 +406,7 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
     const wanted = providers.find(p => p.id === 'claude')?.model;
     const shown = claudeModel(await claudeModels(oldClaude.apiKey), oldClaude.model).slug;
     const changed = !!wanted && wanted !== shown && wanted !== oldClaude.model;
-    const models = claudeApiKey === undefined ? await claudeModels(oldClaude.apiKey) : await claudeModels(newKey); const listed = models.some(m => m.slug === wanted);
+    const models = claudeApiKey === undefined ? await claudeModels(oldClaude.apiKey) : await claudeModels(newKey, true); const listed = models.some(m => m.slug === wanted);
     if (changed && !listed && claudeApiKey === undefined) return res.status(400).json({ error: 'AI 服務設定不正確。' });
     const claudeChoice = !changed ? oldClaude.model : listed ? wanted : '';
     if (newKey) {
@@ -426,7 +430,8 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   if (journal) attachFoodRoutes(app, { barcodeLookup: createBarcodeLookup({ fetcher: barcodeFetcher, now, contact: barcodeContact }), journal, requireProvider, providerChain, running, usesChatgpt: chatgptFor, friendsCache, friendsDailyLimit, now });
   // Vite 或靜態畫面會在 server.js 接上，因此回傳獨立的錯誤 middleware。
   const errors = (error, req, res, next) => {
-    if (res.headersSent) return next(error);
+    if (!(error.status < 500)) logError(`${req.method} ${req.route?.path || '(未知路徑)'}`, error, 500);
+    if (res.headersSent) return req.socket.destroy(); // 回應已送出一部分就直接斷線；不交給 Express 的預設處理，它斷線前會印出含原文的 error.stack
     const safe = /[\u4e00-\u9fff]/.test(error.message) ? error.message : '連線失敗，請檢查網路後重試。';
     res.status(error.status || 500).json({ error: safe });
   };

@@ -1,5 +1,6 @@
 import { NUTRIENTS } from '../client/nutrients.js';
 import { canonicalBarcode } from './journal.js';
+import { expected } from './error-log.js';
 
 export const OFF_PRODUCT_URL = 'https://world.openfoodfacts.org/product/';
 export const BARCODE_SOURCE_TITLE = '條碼資料庫（社群提供）';
@@ -40,7 +41,7 @@ export function offToItem(response, barcode) {
 }
 
 const NOT_AVAILABLE = '暫時無法查詢條碼資料庫，請稍後再試，或改用拍營養標示、手動新增。';
-const unavailable = status => Object.assign(new Error(NOT_AVAILABLE), { status });
+const unavailable = (status, cause) => Object.assign(new Error(NOT_AVAILABLE, { cause }), { status }); // cause：真正的原因，只供錯誤紀錄使用
 // OFF 限速為每 IP 每分鐘 15 次；伺服器端所有身分共用一個視窗，留餘裕只用 10 次，其中朋友合計最多 6 次，免得朋友用光擁有者的名額。
 // 命中快取 24 小時、未命中 1 小時（商品資料可能被補上）；失敗不快取。User-Agent 預設只放通用專案名稱，不含個人資訊；部署者可用 BARCODE_CONTACT 加上自己的聯絡信箱（OFF 建議格式 AppName/Version (ContactEmail)），信箱只存在環境變數，不進程式碼。
 export const OFF_LIMIT = 10, FRIEND_OFF_LIMIT = 6, OFF_WINDOW = 60_000, HIT_TTL = 24 * 3600_000, MISS_TTL = 3600_000, CACHE_MAX = 1000;
@@ -55,14 +56,14 @@ export function createBarcodeLookup({ fetcher = fetch, now = () => new Date(), c
   const prune = (list, at) => { while (list.length && list[0] <= at - OFF_WINDOW) list.shift(); };
   async function fromOff(code, friend) {
     const at = now().getTime(); prune(sent, at); prune(friendSent, at);
-    if (sent.length >= OFF_LIMIT || (friend && friendSent.length >= FRIEND_OFF_LIMIT)) throw unavailable(503);
+    if (sent.length >= OFF_LIMIT || (friend && friendSent.length >= FRIEND_OFF_LIMIT)) throw expected(unavailable(503)); // 自己設的上限，不是服務故障
     sent.push(at); if (friend) friendSent.push(at);
     let response;
-    try { response = await fetcher(`https://world.openfoodfacts.org/api/v2/product/${code}.json?fields=${OFF_FIELDS}`, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(8000) }); } catch { throw unavailable(503); }
+    try { response = await fetcher(`https://world.openfoodfacts.org/api/v2/product/${code}.json?fields=${OFF_FIELDS}`, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(8000) }); } catch (error) { throw unavailable(503, error); }
     let item = null;
     if (response.status !== 404) {
-      if (!response.ok) throw unavailable(503);
-      let body; try { body = await response.json(); } catch { throw unavailable(503); }
+      if (!response.ok) throw unavailable(503, { code: `HTTP_${response.status}` });
+      let body; try { body = await response.json(); } catch (error) { throw unavailable(503, error); }
       item = offToItem(body, code);
     }
     cache.delete(code); cache.set(code, { item, until: now().getTime() + (item ? HIT_TTL : MISS_TTL) });

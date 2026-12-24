@@ -51,7 +51,7 @@ export function createOAuth(rawFetcher = fetch) {
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       const error = new Error(`OpenAI 登入失敗（HTTP ${response.status}）；請重新授權。`);
-      error.code = body.error;
+      error.code = typeof body.error === 'string' ? body.error : `HTTP_${response.status}`;
       throw error;
     }
     return readJSON(response);
