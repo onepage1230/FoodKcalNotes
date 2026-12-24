@@ -43,7 +43,7 @@ ${body}
     } };
 }
 const read = (dir, files = [OWNER]) => files.flatMap(name => [name, name + '-wal'].map(file => fs.readFileSync(path.join(dir, file))));
-const snapshots = dir => ALL.map(name => fs.readFileSync(path.join(dir, 'backups', name)));
+const snapshots = (dir, list = ALL) => list.map(name => fs.readFileSync(path.join(dir, 'backups', name)));
 
 test('README 還原指令：中英一致；沒有 # 註解與 !（互動式 shell 會另外解讀），不會關掉使用者的終端機', () => {
   assert.deepEqual(blocks('README.en.md'), [docker, local]);
@@ -58,8 +58,8 @@ for (const [label, block, started] of [['Docker', docker, 'docker-compose up -d'
       const dir = live(), result = run(shell, block, dir, { files }); assert.equal(result.status, 0, result.stderr);
       for (const name of ALL) { const restored = files.includes(name); assert.equal(fs.existsSync(path.join(dir, name + '-wal')), !restored); if (restored) assert.deepEqual(names(path.join(dir, name)), ['快照內']); }
       assert.equal(calls().at(-1), started); assert.equal(starts(calls()), 1); assert.deepEqual(fs.readdirSync(dir, { recursive: true }).filter(name => name.endsWith('.tmp')), []);
-      const missing = live(), before = read(missing, files); fs.rmSync(path.join(missing, 'backups', files.at(-1)));
-      assert.notEqual(run(shell, block, missing, { files }).status, 0); assert.deepEqual(read(missing, files), before); assert.deepEqual(calls(), []);
+      const missing = live(), before = read(missing, files), rest = ALL.filter(name => name !== files.at(-1)), saved = snapshots(missing, rest); fs.rmSync(path.join(missing, 'backups', files.at(-1)));
+      assert.notEqual(run(shell, block, missing, { files }).status, 0); assert.deepEqual(read(missing, files), before); assert.deepEqual(snapshots(missing, rest), saved); assert.deepEqual(calls(), []);
     }
   });
 
