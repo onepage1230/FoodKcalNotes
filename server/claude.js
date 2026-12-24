@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { safeUrl } from './journal.js';
+import { asNetwork } from './oauth.js';
 
 // Claude 模型清單由 Models API 動態取得（listClaudeModels）；這份種子只在沒有金鑰或取不到清單時使用，旗標與 API 回報的一致。
 // dynamicSearch：可用動態過濾版 web_search_20260209；fallback：支援伺服器端拒絕備援（fallbacks）。
@@ -94,7 +95,7 @@ function mapError(error) {
     return Object.assign(new Error(`Claude 要求失敗（HTTP ${error.status}）${detail ? `：${detail}${hint && ` ${hint}`}` : `。${hint || '要求格式不符。'}`}`),
       { status: error.status });
   }
-  return error;
+  return asNetwork(error); // SDK 只包裝取得回應前的連線錯誤；回應內容讀到一半斷線時是原本的 TypeError
 }
 
 export const redactKey = text => String(text).replace(/sk-ant-[\w-]*/gi, 'sk-ant-***');

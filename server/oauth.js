@@ -21,9 +21,10 @@ export async function verifyIdentity(token, clientId, nonce, jwks) {
 }
 
 // 連不上、或串流傳到一半斷線時，fetch 與回覆內容丟出 TypeError：標記 network，才不會和解析壞掉的回覆時的 TypeError 混在一起。
-const asNetwork = error => error instanceof TypeError ? Object.assign(error, { network: true }) : error;
+export const asNetwork = error => error instanceof TypeError ? Object.assign(error, { network: true }) : error;
 export const markNetwork = fetcher => async (...args) => { try { return await fetcher(...args); } catch (error) { throw asNetwork(error); } };
 export async function* markBody(body) { try { yield* body; } catch (error) { throw asNetwork(error); } }
+const readJSON = response => response.json().catch(error => { throw asNetwork(error); }); // 格式錯誤（SyntaxError）不標記
 export function createOAuth(rawFetcher = fetch) {
   const fetcher = markNetwork(rawFetcher);
   let discoveryPromise;
@@ -32,7 +33,7 @@ export function createOAuth(rawFetcher = fetch) {
     if (!discoveryPromise) discoveryPromise = (async () => {
       const response = await fetcher(`${ISSUER}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(20000) });
       if (!response.ok) throw new Error('無法讀取 OpenAI 登入設定。');
-      const config = await response.json();
+      const config = await readJSON(response);
       if (config.issuer !== ISSUER) throw new Error('OpenAI 登入設定的 issuer 不符。');
       for (const key of ['authorization_endpoint', 'token_endpoint', 'jwks_uri']) {
         if (new URL(config[key]).origin !== ISSUER) throw new Error('OpenAI 登入端點不符。');
@@ -52,7 +53,7 @@ export function createOAuth(rawFetcher = fetch) {
       error.code = body.error;
       throw error;
     }
-    return response.json();
+    return readJSON(response);
   }
   return {
     async authorization(transaction, hostId, account) {
