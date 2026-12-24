@@ -4,6 +4,7 @@ import { isUnresolved, unresolvedCount, kcalText } from './unresolved.js';
 const fmt = n => Math.round(n).toLocaleString('en-US');
 const energy = i => Math.round(i.grams * i.kcalPer100g / 100);
 const mealKcal = m => kcalText(m.kcal, unresolvedCount(m.items), m.items.length);
+const totalKcal = stats => kcalText(stats.kcalTotal, stats.unresolved, stats.items); // 整本日誌
 const when = iso => iso ? new Date(iso).toLocaleString('zh-TW', { hour12: false }) : '—';
 const who = j => j.owner ? `你（${j.login || '本機'}）` : (j.login || '尚未記錄帳號（下次連線後顯示）');
 
@@ -39,7 +40,7 @@ export default function Admin({ api, onBack, onError, source, sourceDetails }) {
       <div className="admin-stats">
         <div><strong>{fmt(current.stats.meals)}</strong><small>餐點</small></div>
         <div><strong>{fmt(current.stats.foods)}</strong><small>食物庫</small></div>
-        <div><strong>{fmt(current.stats.kcalTotal)}</strong><small>總 kcal</small></div>
+        <div><strong>{totalKcal(current.stats)}</strong><small>總 kcal</small></div>
         <div><strong>{fmt(current.stats.goal)}</strong><small>每日目標</small></div>
       </div>
       <div className="admin-tabs">
@@ -71,7 +72,7 @@ export default function Admin({ api, onBack, onError, source, sourceDetails }) {
       <div className="admin-stats">
         <div><strong>{fmt(j.meals)}</strong><small>餐點</small></div>
         <div><strong>{fmt(j.foods)}</strong><small>食物庫</small></div>
-        <div><strong>{fmt(j.kcalTotal)}</strong><small>總 kcal</small></div>
+        <div><strong>{totalKcal(j)}</strong><small>總 kcal</small></div>
       </div>
       <small className="muted">{j.meals ? `${j.firstDay} ～ ${j.lastDay}` : '還沒有紀錄'} · 最後更新 {when(j.updatedAt)}</small>
     </button>)}</div>
