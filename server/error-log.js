@@ -17,11 +17,13 @@ function code(errors) {
   }
   return errors.length > 1 ? word(read(errors.at(-1), 'name')) : undefined;
 }
-// 專案 server/ 內的第一個程式位置；先去掉錯誤訊息，訊息裡寫的位置不算。
+// 專案 server/ 內的第一個程式位置；先去掉 stack 開頭的錯誤訊息，訊息裡寫的位置不算。
+// 訊息只會從第一行開始：在後面才找到的，是程式位置或安裝路徑剛好有相同文字，不能去掉。
 function location(error) {
   const stack = read(error, 'stack'), message = read(error, 'message'); if (typeof stack !== 'string') return undefined;
-  const frames = message && typeof message === 'string' ? stack.split(message).at(-1) : stack, start = frames.indexOf(`${ROOT}server/`);
-  return start < 0 ? undefined : /^server\/[\w-]+\.js:\d+/.exec(frames.slice(start + ROOT.length))?.[0];
+  const start = typeof message === 'string' ? stack.indexOf(message) : -1, header = start < 0 || stack.slice(0, start).includes('\n') ? 0 : start + message.length;
+  const frame = stack.slice(header).split('\n').slice(1).find(line => line.startsWith('    at ') && line.includes(`${ROOT}server/`));
+  return frame && /^server\/[\w-]+\.js:\d+/.exec(frame.slice(frame.indexOf(ROOT) + ROOT.length))?.[0];
 }
 
 // 預期中的情況（使用者停止、登入取消、自己設的上限）：標成已處理，之後不記錄。回傳同一個錯誤，可以直接 throw。
