@@ -142,7 +142,7 @@ footer { color: var(--muted); font-size: .82rem; }
       <ul>
         <li><code>start.bat</code> 安裝套件、<code>vite build</code>、執行 <code>tailscale serve --https=8443 --bg 3000</code>，再 <code>npm start</code>。網址與帳號放在不進 git 的 <code>start.local.bat</code>（<code>REMOTE_ORIGINS</code>、<code>OWNER_LOGIN</code>）。</li>
         <li>伺服器只接受 Host 為 <code>127.0.0.1:3000</code> 或 <code>REMOTE_ORIGINS</code> 的請求。遠端請求沒有 <code>Tailscale-User-Login</code> 就拒絕。</li>
-        <li>每個瀏覽器拿到 HttpOnly session 與 CSRF token，閒置 24 小時才過期；所有 <code>/api</code> 寫入都要帶 CSRF，讀取帶了不符的 CSRF 也會拒絕。</li>
+        <li>每個瀏覽器拿到 HttpOnly session 與 CSRF token，閒置 24 小時才過期；所有 <code>/api</code> 寫入都要帶 CSRF，讀取帶了不符的 CSRF 也會拒絕。session 失效時前端自動換新並重送，但會先核對日誌的識別值（每本日誌 <code>meta</code> 裡的隨機值）；不是同一本就拒絕，請使用者重新開啟首頁。</li>
       </ul>
     </div>
     <div>

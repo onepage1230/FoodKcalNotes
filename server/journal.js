@@ -194,6 +194,8 @@ export function createJournal(filename, { foods: shared = null, photoLimit = 0 }
   trimPhotos(); // 開啟時先整理（上限生效前存的照片）
   const getMeta = key => db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value ?? '';
   const setMeta = (key, value) => db.prepare('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, String(value));
+  // 日誌識別值：第一次開啟時產生的隨機值，之後不變、也跟著快照還原；前端用它確認換 session 後還是同一本日誌。已存在就不寫，另一個程序（維護腳本）同時開啟也不會換掉。
+  db.prepare("INSERT OR IGNORE INTO meta VALUES('journalId',?)").run(randomUUID());
   // 營養目標上線日期（伺服器本地日期）：第一次開啟時寫入，已存在不覆蓋；之前的日子不套用目標與提示。各日誌（含朋友）各自記錄。
   if (!getMeta('nutrientGoalsSince')) { const now = new Date(); setMeta('nutrientGoalsSince', new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10)); }
   function foods(query = '') {

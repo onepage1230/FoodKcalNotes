@@ -4,9 +4,9 @@
 // 讀取也附上 CSRF token：cookie 被換成別的 session 時（另一個分頁，或更新到一半斷線）伺服器會拒絕，不會直接回傳另一本日誌。
 // locks（Web Locks）：同一個瀏覽器的分頁輪流更新，後面的分頁沿用前面取得的 session，不會互相覆寫 cookie；不支援時各自更新。
 export function createApi({ csrf, onPairing, fetcher = fetch, locks = globalThis.navigator?.locks }) {
-  let journal, moved = false; // journal：這個分頁所屬的日誌（/api/status 的識別值）；moved：身分已變更，重新載入前拒絕所有要求
+  let journal, moved = false; // journal：這個分頁所屬日誌的識別值（/api/status）；moved：日誌已換成另一本，重新載入前拒絕所有要求
   let renewing = null, renewals = 0; // 同時失敗的要求共用 renewing；renewals 分辨要求送出後是否已經換過 session
-  const guard = () => { if (moved) throw new Error('登入身分已變更，請重新開啟首頁。'); };
+  const guard = () => { if (moved) throw new Error('日誌或登入身分已變更，請重新開啟首頁。'); };
   async function send(url, method, body, token = csrf.current, signal) {
     guard();
     const response = await fetcher(url, { signal, method, headers: { ...(body !== undefined || method === 'DELETE' ? { 'Content-Type': 'application/json' } : {}), ...(token ? { 'X-CSRF-Token': token } : {}) },
@@ -14,7 +14,7 @@ export function createApi({ csrf, onPairing, fetcher = fetch, locks = globalThis
     const data = await response.json(); guard();
     return { response, data };
   }
-  // 第一次記住日誌，之後核對：換了 Tailscale 帳號或 OWNER_LOGIN 時，不能把原日誌的內容寫進另一本。未配對的狀態沒有 journal，由重送後的配對流程處理。
+  // 第一次記住日誌，之後核對：換了 Tailscale 帳號、OWNER_LOGIN 或資料夾時，不能把原日誌的內容寫進另一本。未配對的狀態沒有 journal，由重送後的配對流程處理。
   function bind(data) {
     if (data.pairing) return;
     moved ||= journal !== undefined && data.journal !== journal; guard();
