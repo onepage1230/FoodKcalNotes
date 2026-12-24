@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { createApp, contentSecurityPolicy } from './app.js';
-import { createStore, loadOwnerToken } from './storage.js';
+import { createStore, friendIds, loadOwnerToken } from './storage.js';
 import { createJournal } from './journal.js';
+import { createSnapshots } from './snapshot.js';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 
@@ -42,10 +43,8 @@ function journalFor(login) {
 }
 // 管理員檢視：主日誌加上 friends 資料夾裡所有日誌（包含這次啟動後尚未連線的人）。
 function listJournals() {
-  const ids = fs.existsSync(friendsDirectory) ? fs.readdirSync(friendsDirectory)
-    .map(name => /^meals-([0-9a-f]{16})\.sqlite$/.exec(name)?.[1]).filter(Boolean) : [];
   return [{ id: 'owner', login: ownerLogin, owner: true, journal },
-    ...ids.map(id => { const j = openFriend(id); return { id, login: j.getMeta('login'), owner: false, journal: j }; })];
+    ...friendIds(dataDirectory).map(id => { const j = openFriend(id); return { id, login: j.getMeta('login'), owner: false, journal: j }; })];
 }
 listJournals(); // 啟動時打開所有朋友日誌，觸發一次性食物庫搬移。
 // CHATGPT_SHARED=1：朋友也可使用擁有者的 ChatGPT 額度（預設關閉，依 OpenAI 條款帳號不可分享）。
@@ -80,11 +79,16 @@ app.use(errors);
 // 配對網址與配對碼印在啟動訊息（docker-compose logs 看得到；能讀 Docker 紀錄的 NAS 管理員也看得到）。
 const pairing = ownerToken ? `\n\n擁有者配對（OWNER_TOKEN=1）：在要使用的瀏覽器開啟以下網址完成配對，或在配對畫面貼上配對碼。` +
   [origin, ...remoteOrigins].map(o => `\n  ${o}/?pair=${ownerToken}`).join('') + `\n配對碼：${ownerToken}\n（也存在 ${path.join(dataDirectory, 'owner.token')}；刪除後重啟會換新的，所有裝置需重新配對）` : '';
-const server = app.listen(port, '127.0.0.1', () => console.log(`\n飲食日誌 v2.0.0 已啟動：${origin}${remoteOrigins.map(o => `\n遠端（Tailscale）：${o}`).join('')}${pairing}\n按 Ctrl+C 結束。\n`));
+const snapshots = createSnapshots({ dataDirectory });
+const server = app.listen(port, '127.0.0.1', error => {
+  if (error) return; // 由下方的 error 事件處理
+  snapshots.start();
+  console.log(`\n飲食日誌 v2.0.0 已啟動：${origin}${remoteOrigins.map(o => `\n遠端（Tailscale）：${o}`).join('')}${pairing}\n按 Ctrl+C 結束。\n`);
+});
 server.on('error', error => {
   console.error(error.code === 'EADDRINUSE' ? `連接埠 ${port} 已被使用，請改用 PORT 環境變數。` : `本機服務無法啟動（${error.code || error.message}）。`);
   process.exit(1);
 });
-async function shutdown() { server.close(); journal.close(); for (const j of friends.values()) j.close(); await vite?.close(); process.exit(0); }
+async function shutdown() { server.close(); snapshots.stop(); journal.close(); for (const j of friends.values()) j.close(); await vite?.close(); process.exit(0); }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

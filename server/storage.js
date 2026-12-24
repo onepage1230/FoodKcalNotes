@@ -18,6 +18,12 @@ function dpapi(op, data) {
 }
 export const dpapiProtector = { protect: data => dpapi('Protect', data), unprotect: data => dpapi('Unprotect', data) };
 
+// 朋友日誌的帳號雜湊：資料夾內 friends/meals-<16 碼>.sqlite；其他檔名一律不算日誌。
+export function friendIds(directory) {
+  const friends = path.join(directory, 'friends');
+  return fs.existsSync(friends) ? fs.readdirSync(friends).map(name => /^meals-([0-9a-f]{16})\.sqlite$/.exec(name)?.[1]).filter(Boolean) : [];
+}
+
 function writeAtomic(filename, content) {
   // 先寫暫存檔，再原子替換，避免寫到一半遺失 refresh token。
   const temp = `${filename}.${randomUUID()}.tmp`;
