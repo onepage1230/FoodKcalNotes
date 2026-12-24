@@ -1,6 +1,6 @@
 import express from 'express';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { createOAuth, createTransaction, random, RESOURCE, ISSUER } from './oauth.js';
+import { createOAuth, markNetwork, createTransaction, random, RESOURCE, ISSUER } from './oauth.js';
 import { attachFoodRoutes, fallbackWorthy } from './food-routes.js';
 import { createBarcodeLookup } from './barcode.js';
 import { collectResponse } from './food-analysis.js';
@@ -240,7 +240,7 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   async function api(account, suffix, options = {}) {
     const token = await ensureToken(account);
     if (!account.scopes?.includes('chatgpt.tokens.use.direct')) throw Object.assign(new Error('ChatGPT plan 授權已失效，請重新授權。'), { status: 403 });
-    const response = await fetcher(`${RESOURCE}${suffix}`, { ...options,
+    const response = await markNetwork(fetcher)(`${RESOURCE}${suffix}`, { ...options,
       headers: { ...options.headers, Authorization: `Bearer ${token}` } });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));

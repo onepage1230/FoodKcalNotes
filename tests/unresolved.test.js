@@ -82,6 +82,7 @@ async function searchThen(t, failure, kcalPer100g = 150) {
 test('搜尋時遇到額度或限流錯誤：不再多花一次估算，整餐失敗並保留原訊息', async t => {
   const failures = [401, 402, 429].map(status => Object.assign(new Error(`要求失敗（HTTP ${status}）`), { status }));
   failures.push(Object.assign(new Error('Claude 要求失敗（HTTP 400）：Your credit balance is too low to access the Anthropic API.'), { status: 400 }),
+    Object.assign(new Error('OpenAI 要求失敗（HTTP 403 / usage_limit_reached）。'), { status: 403 }),
     ...['usage_limit_reached', 'rate_limit_exceeded', 'insufficient_quota'].map(code => new Error(`模型分析未完成（${code}），請檢查額度或重試。`)));
   for (const failure of failures) for (const kcal of [150, null]) {
     const { kinds, result } = await searchThen(t, failure, kcal);
