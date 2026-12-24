@@ -243,7 +243,7 @@ A restore replaces the current journal with the snapshot, and anything recorded 
 
 On a new machine, do not start the service before the restore is done: the service creates an empty journal and snapshots it, which can replace the copy in `backups/` as soon as it starts. If you have already started it, use the snapshot from your external backup.
 
-Paste the whole block in the project folder. Each step runs only if the one before it succeeded. If it stops with an error or is interrupted, **do not start the service**: fix the cause and paste the whole block again. If the error came before `rm`, the current journal is unchanged, so you can also give up on the restore and start the service as it was. `rm` deletes the old journal's `-wal`, which would corrupt the restored file if it stayed.
+Paste the whole block in the project folder. Each step runs only if the one before it succeeded. If it stops with an error or is interrupted, **do not start the service**: fix the cause and paste the whole block again. If the error came before `rm`, the current journal is unchanged, so you can also give up on the restore: delete the leftover `meals.sqlite.tmp`, if there is one, and start the service. `rm` deletes the old journal's `-wal`, which would corrupt the restored file if it stayed.
 
 **Docker** (set `D` to `DATA_DIR` from `.env`):
 

@@ -29,8 +29,9 @@ async function setup(t) {
     run(shell, block, dir, { fail, file = 'meals.sqlite' } = {}) {
       fs.rmSync(bin, { recursive: true }); fs.mkdirSync(bin); fs.rmSync(log, { force: true });
       stub('sudo', 'exec "$@"'); stub('chown', ''); for (const name of ['docker-compose', 'npm']) stub(name, `echo "${name} $*" >> '${log}'`);
+      // zsh -f：不讀 ~/.zshenv，否則它改過的 PATH 可能讓真的 npm、docker-compose 蓋過替身。
       if (fail) stub(fail, fail === 'cp' ? 'head -c 100 "$1" > "$2"; exit 1' : 'exit 1'); // cp：寫到一半磁碟滿了
-      return spawnSync(shell, { input: block.replace(/^D=.*$/m, `D='${dir}'`).replace(/^F=.*$/m, `F=${file}`), env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
+      return spawnSync(shell, shell.endsWith('zsh') ? ['-f'] : [], { cwd: dir, input: block.replace(/^D=.*$/m, `D='${dir}'`).replace(/^F=.*$/m, `F=${file}`), env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
     } };
 }
 const read = dir => ['meals.sqlite', 'meals.sqlite-wal'].map(name => fs.readFileSync(path.join(dir, name)));
