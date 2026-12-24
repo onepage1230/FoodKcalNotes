@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createJournal } from '../server/journal.js';
 import { createSnapshots } from '../server/snapshot.js';
 
-const blocks = file => [...fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8').split(/^#### .*(?:從快照還原|Restore from a snapshot)$/m)[1].split(/^## /m)[0].matchAll(/^```sh\n([^]*?)^```$/gm)].map(m => m[1]);
+const blocks = file => [...fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8').replaceAll('\r\n', '\n').split(/^#### .*(?:從快照還原|Restore from a snapshot)$/m)[1].split(/^## /m)[0].matchAll(/^```sh\n([^]*?)^```$/gm)].map(m => m[1]);
 const [docker, local] = blocks('README.md'), FRIEND = 'friends/meals-0123456789abcdef.sqlite';
 const shells = ['/bin/sh', '/bin/bash', '/bin/zsh'].filter(s => fs.existsSync(s));
 const save = (journal, name) => journal.saveMeal({ day: '2026-01-01', time: '12:00', name, photo: '', items: [{ name: '白飯', grams: 100, kcalPer100g: 183 }] });
