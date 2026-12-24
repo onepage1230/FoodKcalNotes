@@ -7,7 +7,8 @@ import { WEIGHT_MIN, WEIGHT_MAX } from './weight.js';
 import WeightCard from './WeightCard.jsx';
 import { NUTRIENT_GOALS, nutrientGoals, goalInfo, goalStatus, GOAL_STATUS_TEXT } from './nutrient-goals.js';
 import { NUTRIENTS, nutrientValue, nutrientTotals, kcalMismatch } from './nutrients.js';
-import { isUnresolved, unresolvedCount, kcalTotal, kcalText, remainingText } from './unresolved.js';
+import { isUnresolved, unresolvedCount, kcalTotal, kcalText, remainingText, weekSummary } from './unresolved.js';
+import { applyReply, placeFood } from './item-request.js';
 import { showCandidates } from './candidate-view.js';
 import Barcode from './Barcode.jsx';
 import { barcodeDraft, withBarcode, aiBlockedReason } from './barcode-view.js';
@@ -98,7 +99,7 @@ export default function App() {
   const [theme,setTheme]=useState(()=>{try{const v=localStorage.getItem('theme');return v==='light'||v==='dark'?v:'system';}catch{return 'system';}});
   const album=useRef(null); const threadEnd=useRef(null); const pane=useRef(null); const drag=useRef(null); const lastInput=useRef(null);
   const csrf=useRef(''); const repeatBusy=useRef(false); const candidateSeq=useRef(0); const weightSeq=useRef(latest()).current; const onScreen=useRef(screen); onScreen.current=screen; const active=status?.accounts.find(a=>a.client_id===status.activeId);
-  const sum=meals.reduce((s,m)=>s+m.kcal,0); const dayItems=meals.flatMap(m=>m.items),dayUnresolved=unresolvedCount(dayItems),dayTotal=kcalTotal(sum,dayUnresolved,dayItems.length); const remaining=settings.goal-sum; const candidatesShown=showCandidates({day,today:today(),candidates});
+  const sum=meals.reduce((s,m)=>s+m.kcal,0); const dayItems=meals.flatMap(m=>m.items),dayUnresolved=unresolvedCount(dayItems),dayTotal=kcalTotal(sum,dayUnresolved,dayItems.length); const remaining=settings.goal-sum; const candidatesShown=showCandidates({day,today:today(),candidates}); const weekView=weekSummary(week,since,today());
   const filteredFoods=foods.filter(f=>(f.name+' '+f.aliases.join(' ')).toLowerCase().includes(query.toLowerCase())&&(group==='全部'||foodGroup(f)===group));
   const groups=Object.entries(foods.reduce((c,f)=>{const g=foodGroup(f);c[g]=(c[g]||0)+1;return c;},{})).sort((a,b)=>b[1]-a[1]);
 
@@ -213,7 +214,7 @@ export default function App() {
   async function estimate(item){if(needModel())return;
     setError('');setEstimating(s=>[...s,item.id]);
     try{const r=await api('/api/estimate',{name:item.name,model:settings.model,fallback:settings.fallback,id:item.id,grams:Number(item.grams)||100});
-      setDraft(d=>d&&{...d,warnings:[...(d.warnings||[]),...r.warnings],items:d.items.flatMap(i=>i.id!==item.id?[i]:r.items)});}
+      setDraft(d=>d&&{...d,warnings:[...(d.warnings||[]),...r.warnings],items:applyReply(d.items,item,r.items)});}
     catch(e){setError(e.message);}finally{setEstimating(s=>s.filter(id=>id!==item.id));}}
   // 「以新名稱重新查詢」：先存下草稿（名稱才會保留），再交給背景工作重查這一項；完成後伺服器直接更新這筆餐點。
   async function relookup(item){if(needModel())return;setError('');setRelookups(r=>[...r,{itemId:item.id,name:item.name}]);
@@ -224,7 +225,7 @@ export default function App() {
   useEffect(()=>{if(screen!=='result'||!relookups.some(r=>r.id))return;let stop=false;const end=r=>setRelookups(x=>x.filter(y=>y.id!==r.id));
     const tick=()=>loadJobs().then(list=>relookups.filter(r=>r.id).forEach(async r=>{const j=list.find(x=>x.id===r.id);if(stop||j?.status==='running')return;end(r);
       if(!j)return;if(j.status==='error')return setError(j.error||'重新查詢失敗，請重試。');
-      try{const m=await api('/api/meals/'+j.mealId);const saved=m.items.find(i=>i.id===r.itemId);setDraft(d=>d?.id===m.id&&saved?{...d,warnings:[...(d.warnings||[]),...(j.result?.warnings||[])],items:d.items.map(i=>i.id===saved.id?saved:i)}:d);await dropJob(j.id).catch(()=>{});notify(`已更新「${r.name}」`);}catch(e){setError(e.message);}})).catch(()=>{});
+      try{const m=await api('/api/meals/'+j.mealId);const saved=m.items.find(i=>i.id===r.itemId);setDraft(d=>d?.id===m.id&&saved?{...d,warnings:[...(d.warnings||[]),...(j.result?.warnings||[])],items:applyReply(d.items,saved,[saved])}:d);await dropJob(j.id).catch(()=>{});notify(`已更新「${r.name}」`);}catch(e){setError(e.message);}})).catch(()=>{});
     tick();const t=setInterval(tick,1500);return()=>{stop=true;clearInterval(t);};},[screen,relookups]);
   function addManual(){setDraft(d=>({...d,items:[...d.items,{id:crypto.randomUUID(),name:'',grams:100,kcalPer100g:0,source:'manual',aliases:[],notes:'',sourceUrl:'',sourceTitle:'',cache:false,matched:false}]}));}
   const saveDraft=d=>api('/api/meals',{...d,items:d.items.map(i=>({...i,grams:Number(i.grams),kcalPer100g:isUnresolved(i)?null:Number(i.kcalPer100g),...Object.fromEntries(NUTRIENTS.map(n=>[n.key,nutrientValue(i[n.key])]))}))});
@@ -241,9 +242,7 @@ export default function App() {
     catch(e){setError(e.message);}finally{repeatBusy.current=false;setRepeating(false);}}
   async function removeMeal(){if(!window.confirm('刪除這筆餐點紀錄？'))return;try{await api('/api/meals/'+detail.id,undefined,'DELETE');setJobs(js=>js.filter(j=>!(j.status==='done'&&j.mealId===detail.id)));await loadJournal();setScreen('home');notify('已刪除紀錄');}catch(e){setError(e.message);}}
   async function openFoods(pick=false){setPicking(pick);setQuery('');setError('');try{setFoods((await api('/api/foods')).foods);setScreen('foods');}catch(e){setError(e.message);}}
-  // picking 是待填項目的 id 時，選到的食物取代那一項（保留克數，不學別名）；否則加成新項目。
-  function pickFood(f){const index=draft.items.findIndex(i=>i.id===picking);if(index>=0)editItem(index,{...f,id:picking,foodId:f.id,matched:true,cache:false,nutrientsEdited:false,recognizedName:'',similar:[]});
-    else setDraft(d=>({...d,items:[...d.items,{...f,id:crypto.randomUUID(),foodId:f.id,grams:100,matched:true,cache:false}]}));setScreen('result');}
+  function pickFood(f){setDraft(d=>({...d,items:placeFood(d.items,picking,f)}));setScreen('result');}
   // AI 服務鏈：先更新畫面，失敗就還原。key 只在送出時帶上，伺服器不會回傳。
   async function saveProviders(list,extra){const prev=providers;setProviders(list);
     try{const d=await api('/api/providers',{providers:list.map(({id,enabled,model})=>({id,enabled,model})),...extra});setProviders(d.providers);setStatus(s=>s&&{...s,providersReady:d.providers.some(p=>p.enabled&&p.ready)});notify('AI 服務已更新');return true;}
@@ -337,7 +336,7 @@ export default function App() {
     {screen==='detail'&&detail&&<div className="screen">{back(detail.day+' · '+detail.time)}<div className="scroll page-pad"><h1>{detail.name}</h1><div className="detail-total">{mealKcal(detail)}<small> kcal</small></div>{unresolvedCount(detail.items)>0&&<p className="notice">「{detail.items.filter(isUnresolved).map(i=>i.name).join('、')}」待填：查不到熱量，總計還沒算進去。按「編輯這筆紀錄」填入每 100g 熱量或重新查詢。</p>}<NutrientTotals totals={detail.nutrients||nutrientTotals(detail.items)} count={detail.items.length}/>{detail.photo&&<img className="detail-photo" src={detail.photo} alt={detail.name}/>}
       <div className="card">{detail.items.map((i,k)=><div className="detail-item" key={k}><div><b>{i.name}</b>{source(i)}</div><p>{i.grams}g <strong>{isUnresolved(i)?'待填':`${fmt(energy(i))} kcal`}</strong></p>{sourceDetails(i)}</div>)}</div>
       <button className="primary full" onClick={()=>{setDraft({...detail,warnings:[],note:''});setPhoto('');setText('');setSteps([]);setScreen('result');}}>編輯這筆紀錄</button><button className="outline full" disabled={repeating} onClick={()=>repeatMeal()}>{repeating?'記錄中…':'再記一次'}</button><button className="outline danger full" onClick={removeMeal}>刪除這筆紀錄</button></div></div>}
-    {screen==='history'&&<div className="screen">{back('這一週')}<div className="scroll page-pad"><label>選擇日期<input type="date" value={day} min={since} max={today()} onChange={e=>chooseDay(e.target.value)}/></label><p className="muted">本週平均（含未記錄日）</p><div className="detail-total">{kcalText(week.filter(h=>h.day<=today()&&h.day>=since).reduce((s,h,_,a)=>s+h.kcal/a.length,0),week.reduce((n,h)=>n+(h.unresolved||0),0))}<small> kcal</small></div><p className="muted tiny">未記錄不代表沒有進食。</p>{week.filter(h=>h.day<=today()&&h.day>=since).reverse().map(h=><button className="history-row" key={h.day} onClick={()=>chooseDay(h.day)}><i style={{background:h.kcal>settings.goal?'var(--peach)':'var(--purple)'}}/><span>{h.day.slice(5).replace('-','/')}　週{'日一二三四五六'[new Date(h.day+'T12:00:00').getDay()]}</span><small>{h.count?h.count+' 餐':'未記錄'}{h.unresolved>0&&`・${h.unresolved} 項待填`}</small><strong>{kcalText(h.kcal,h.unresolved)}</strong></button>)}</div></div>}
+    {screen==='history'&&<div className="screen">{back('這一週')}<div className="scroll page-pad"><label>選擇日期<input type="date" value={day} min={since} max={today()} onChange={e=>chooseDay(e.target.value)}/></label><p className="muted">本週平均（含未記錄日）</p><div className="detail-total">{weekView.average}<small> kcal</small></div><p className="muted tiny">未記錄不代表沒有進食。</p>{weekView.days.reverse().map(h=><button className="history-row" key={h.day} onClick={()=>chooseDay(h.day)}><i style={{background:h.kcal>settings.goal?'var(--peach)':'var(--purple)'}}/><span>{h.day.slice(5).replace('-','/')}　週{'日一二三四五六'[new Date(h.day+'T12:00:00').getDay()]}</span><small>{h.count?h.count+' 餐':'未記錄'}{h.unresolved>0&&`・${h.unresolved} 項待填`}</small><strong>{h.text}</strong></button>)}</div></div>}
     {screen==='settings'&&<div className="screen swipe" {...swipe(dir=>dir>0&&goHome)}>{back('設定')}<div className="scroll page-pad settings-grid">
       <section className="card"><h2>AI 服務</h2>{status?.remote?<p className="muted">{status.user&&<>Tailscale：{status.user}<br/></>}{(status.providersReady??active?.signedIn)?'使用電腦上設定的 AI 服務。':status.providersError||'電腦尚未設定 AI 服務，請在電腦上開啟 127.0.0.1 設定。'}</p>:<>{(providers.length?providers:[{id:'chatgpt',label:'ChatGPT',fallback:true}]).map((p,i)=>{const gpt=p.id==='chatgpt',on=gpt?active?.signedIn:!!p.keyHint;return <div className="provider" key={p.id}><div className="account-row"><label className="radio">{!p.fallback&&<input type="checkbox" checked={p.enabled} onChange={e=>editProvider(p.id,{enabled:e.target.checked})}/>}<span>{p.label} <span className="source">{gpt?(on?'已登入 '+(active.email||active.name||''):'未登入'):(on?'已設定 '+p.keyHint:'未設定')}</span></span></label>{!p.fallback&&<><button className="outline" aria-label={'上移 '+p.label} disabled={!i} onClick={()=>moveProvider(i,-1)}>↑</button><button className="outline" aria-label={'下移 '+p.label} disabled={i===providers.length-1} onClick={()=>moveProvider(i,1)}>↓</button></>}</div>
         {gpt?<>{status?.accounts.length>1&&status.accounts.map((a,index)=><div className="account-row" key={a.client_id}><p>{a.email||a.name||'ChatGPT 帳號'}<small>註冊 {index+1}{a.client_id===status.activeId?' · 使用中':''}</small></p>{a.signedIn?<button className="outline" disabled={a.client_id===status.activeId} onClick={()=>switchAccount(a.client_id)}>切換</button>:loginForm(a.client_id,'重新登入')}</div>)}

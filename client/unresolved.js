@@ -8,3 +8,9 @@ const fmt = n => Math.round(n).toLocaleString('en-US');
 export const kcalTotal = (kcal, unresolved, count) => unresolved && unresolved >= count ? { prefix: '', value: '—' } : { prefix: unresolved ? '至少' : '', value: fmt(kcal) };
 export function kcalText(kcal, unresolved, count) { const { prefix, value } = kcalTotal(kcal, unresolved, count); return prefix ? `${prefix} ${value}` : value; }
 export const remainingText = (goal, kcal, unresolved) => goal >= kcal ? `距離目標${unresolved ? '最多' : ''} ${fmt(goal - kcal)}` : `超過目標${unresolved ? '至少' : ''} ${fmt(kcal - goal)}`;
+// 歷史頁：可見的日子（開始記錄日到今天）與各日總計、本週平均的顯示文字。
+export function weekSummary(week, since, today) {
+  const days = week.filter(h => h.day <= today && h.day >= since);
+  return { days: days.map(h => ({ ...h, text: kcalText(h.kcal, h.unresolved) })),
+    average: kcalText(days.reduce((s, h) => s + h.kcal / days.length, 0), week.reduce((n, h) => n + (h.unresolved || 0), 0)) };
+}

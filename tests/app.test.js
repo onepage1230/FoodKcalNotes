@@ -4,7 +4,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { generateKeyPair, SignJWT } from 'jose';
 import { createApp, allowedModel, contentSecurityPolicy } from '../server/app.js';
 import { modelInfo } from './helpers/claude-models.js';
-import { verifyIdentity, ISSUER } from '../server/oauth.js';
+import { verifyIdentity, createOAuth, ISSUER } from '../server/oauth.js';
 import { readSSE } from '../server/sse.js';
 import { createJournal } from '../server/journal.js';
 import { createBarcodeLookup, CACHE_MAX } from '../server/barcode.js';
@@ -382,6 +382,21 @@ test('背景分析遇到額度錯誤：保留原訊息，之後不再呼叫；�
   assert.deepEqual(asked.sort(), ['丙菜', '乙菜', '甲菜']);
   assert.equal(claude.calls.length, 1); assert.match(JSON.stringify(claude.calls[0].messages), /乙菜/);
 });
+// 查「乙菜」時連不上（fetch 丟出 TypeError）或回覆壞掉（content 夾 null，解析時也是 TypeError）。
+test('連不上服務才算整體錯誤；回覆結構壞掉只影響那一項', async t => {
+  const body = { model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' };
+  const f = await fixture(t); const normal = mealReply(['甲菜', '乙菜'], () => guess(100));
+  f.calls.reply = request => JSON.stringify(request).includes('乙菜') ? [{ type: 'message', content: [null] }] : normal(request);
+  const broken = await f.analyze(body); assert.deepEqual([broken.status, broken.result?.items.map(i => !!i.unresolved)], ['done', [false, true]]);
+  const asked = [], stalling = stallingFetcher(eightDishes, asked, 0);
+  const g = await fixture(t, { fetcher: async (url, options) => { if (options.body?.includes('\\"乙菜\\"')) throw new TypeError('fetch failed'); return stalling(url, options); } });
+  const offline = await g.analyze(body); assert.deepEqual([offline.status, offline.error, offline.mealId, asked], ['error', '連線失敗，請檢查網路後重試。', '', ['甲菜', '丙菜']]);
+});
+test('更新 ChatGPT 憑證時連不上：同樣是整體錯誤', async t => {
+  const f = await fixture(t, { oauth: createOAuth(async () => { throw new TypeError('fetch failed'); }), fetcher: async (url, options) => { const response = await stallingFetcher(['甲菜', '乙菜'], [], 0)(url, options); f.account.expiresAt = options.body ? 0 : Date.now() + 9e6; return response; } });
+  f.account.expiresAt = Date.now() + 9e6; const job = await f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
+  assert.deepEqual([job.status, job.error], ['error', '連線失敗，請檢查網路後重試。']);
+});
 test('分析途中使用者停止（登出）：工作顯示「分析已停止。」，不存餐點', async t => {
   const asked = []; const f = await fixture(t, { fetcher: stallingFetcher(eightDishes, asked, 0) });
   const running = f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
@@ -467,6 +482,18 @@ test('背景重新查詢：只查這一項並改寫已存餐點，保留重量�
   const gone = await relookup({ name: '另一種排骨' });
   assert.deepEqual([gone.status, gone.error], ['error', '品項已被刪除。']);
   assert.deepEqual((await (await f.request('/api/meals/' + meal.id)).json()).items.map(i => i.id), ['x2']);
+});
+test('重新查詢期間使用者已存下自己的決定（填熱量、選食物庫、改名）：晚到的結果不覆蓋；只改克數則照常更新', async t => {
+  const f = await fixture(t); const foodId = f.journal.putFood({ name: '家常豆腐', kcalPer100g: 110, source: 'manual' });
+  const during = async patch => {
+    const { id } = f.journal.saveMeal({ name: '午餐', day: '2026-10-02', time: '12:00', photo: '', items: [{ id: 'x1', name: '神秘豆腐', grams: 80, kcalPer100g: null, unresolved: true }] });
+    f.calls.reply = () => { const now = f.journal.meal(id); f.journal.saveMeal({ ...now, items: [{ ...now.items[0], ...patch }] }); return JSON.stringify(guess(200)); };
+    const job = await f.analyze({ model: 'gpt-5.6-terra', fallback: 'llm', mealId: id, itemId: 'x1', name: '神秘豆腐' }, undefined, '/api/jobs/relookup');
+    const [i] = f.journal.meal(id).items; return [job.status, i.name, i.grams, i.kcalPer100g];
+  };
+  assert.deepEqual(await during({ kcalPer100g: 45 }), ['error', '神秘豆腐', 80, 45]); assert.deepEqual(await during({ kcalPer100g: 0 }), ['error', '神秘豆腐', 80, 0]);
+  assert.deepEqual(await during({ name: '家常豆腐', kcalPer100g: 110, foodId, matched: true }), ['error', '家常豆腐', 80, 110]);
+  assert.deepEqual(await during({ name: '嫩豆腐' }), ['error', '嫩豆腐', 80, null]); assert.deepEqual(await during({ grams: 95 }), ['done', '神秘豆腐', 95, 200]);
 });
 // ticket 07：重新查詢與單項 AI 估算帶上營養素
 const FILL = { proteinPer100g: 2.5, fatPer100g: 0.3, carbsPer100g: 28, sugarPer100g: 0, sodiumMgPer100g: 1 };
@@ -627,6 +654,11 @@ test('管理員檢視：本機可唯讀瀏覽所有日誌，遠端（含擁有�
     assert.equal((await (await f.request('/api/status', null, remote(login))).json()).admin, false);
   }
   assert.equal((await f.request('/api/admin/journals/nope')).status, 404);
+  // 待填：統計涵蓋整本日誌，不受列表筆數限制。
+  for (const time of ['09:00', '10:00']) await f.request('/api/meals', { ...meal, time, items: [...meal.items, { name: '謎', grams: 50, kcalPer100g: null, unresolved: true }] }, remote('friend@example.com'));
+  const totals = s => [s.kcalTotal, s.unresolved, s.items];
+  assert.deepEqual(totals((await (await f.request('/api/admin/journals')).json()).journals[1]), [225, 2, 5]);
+  assert.deepEqual(totals((await (await f.request(`/api/admin/journals/${list[1].id}?limit=1`)).json()).stats), [225, 2, 5]);
 });
 test('食物庫在 app 內唯讀：沒有新增、匯入路由，朋友讀到共用庫', async t => {
   const f = await fixture(t); f.journal.putFood({ name: '測試飯', kcalPer100g: 130, source: 'web' });
@@ -1815,4 +1847,8 @@ test('改拍營養標示的工作記著條碼：重新整理後從工作紀錄�
   assert.equal((await (await f.request('/api/jobs/' + withCode.id)).json()).barcode, BARCODE);
   assert.equal((await (await f.request('/api/jobs/' + plain.id)).json()).barcode, '');
   assert.ok((await (await f.request('/api/jobs')).json()).jobs.some(j => j.id === withCode.id && j.barcode === BARCODE));
+});
+test('餐點含空的項目：回報 400，不是連線失敗', async t => {
+  const f = await fixture(t); const response = await f.request('/api/meals', { name: '測試', day: '2026-10-02', time: '12:00', photo: '', items: [null] });
+  assert.equal(response.status, 400); assert.match((await response.json()).error, /食物需要名稱/);
 });

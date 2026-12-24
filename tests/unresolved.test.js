@@ -73,6 +73,28 @@ test('整體服務錯誤：保留原錯誤、不再開始新的查詢、中止�
     assert.deepEqual([atFailure, calls, aborted], [3, 3, 2], failure.message);
   }
 });
+// 搜尋（帶 tools）與估算分開回覆，記錄每次呼叫的種類。
+async function searchThen(t, failure, kcalPer100g = 150) {
+  const kinds = []; const result = run(t, names(2), (food, signal, body) => { if (food !== '測試乙') return answer(estimate);
+    kinds.push(body.tools ? '搜尋' : '估算'); if (body.tools) throw failure; return answer({ kcalPer100g }); }, { fallback: 'web' });
+  return { kinds, result };
+}
+test('搜尋時遇到額度或限流錯誤：不再多花一次估算，整餐失敗並保留原訊息', async t => {
+  const failures = [401, 402, 429].map(status => Object.assign(new Error(`要求失敗（HTTP ${status}）`), { status }));
+  failures.push(Object.assign(new Error('Claude 要求失敗（HTTP 400）：Your credit balance is too low to access the Anthropic API.'), { status: 400 }),
+    ...['usage_limit_reached', 'rate_limit_exceeded', 'insufficient_quota'].map(code => new Error(`模型分析未完成（${code}），請檢查額度或重試。`)));
+  for (const failure of failures) for (const kcal of [150, null]) {
+    const { kinds, result } = await searchThen(t, failure, kcal);
+    await assert.rejects(result, error => error === failure, failure.message); assert.deepEqual(kinds, ['搜尋'], failure.message);
+  }
+});
+test('搜尋時遇到 403、5xx、400 或逾時：照舊降級為估算（ADR 0005）', async t => {
+  const failures = [[400, 'invalid_request'], [403, 'insufficient_permissions'], [500, 'server_error'], [529, 'overloaded']].map(([status, code]) => Object.assign(new Error(`要求失敗（HTTP ${status} / ${code}）`), { status }));
+  for (const failure of [...failures, Object.assign(new Error('timeout'), { timeout: true }), new Error('模型分析未完成（server_error），請檢查額度或重試。')]) {
+    const { kinds, result } = await searchThen(t, failure);
+    assert.deepEqual((await result).items.map(i => [i.kcalPer100g, i.source]), [[150, 'llm'], [150, 'llm']], failure.message); assert.deepEqual(kinds, ['搜尋', '估算'], failure.message);
+  }
+});
 test('每一項都查不到：整個分析失敗並說明；只有一項時保留原本的錯誤', async t => {
   await assert.rejects(run(t, names(3), () => answer({ kcalPer100g: null })), /測試甲、測試乙、測試丙/);
   await assert.rejects(run(t, names(1), () => answer({ kcalPer100g: null })), /無法估計「測試甲」/);
@@ -100,6 +122,10 @@ test('填入熱量（含 0）就清除待填；沒有標記的空熱量仍拒絕
   }
   assert.throws(() => db.saveMeal(meal([{ ...known, kcalPer100g: null }])), /每 100g 熱量/);
 });
+test('空的項目：和其他無效項目一樣回報 400 驗證錯誤', t => {
+  const db = createJournal(':memory:'); t.after(() => db.close());
+  for (const item of [null, undefined, 0, '飯']) assert.throws(() => db.saveMeal(meal([item])), { status: 400 }, String(item));
+});
 test('待填項目不寫入食物庫、不加別名、不補營養素，即使帶著會觸發寫入的欄位', t => {
   const db = createJournal(':memory:'); t.after(() => db.close());
   const foodId = db.putFood({ name: '測試湯', kcalPer100g: 40, source: 'web' });
@@ -108,10 +134,10 @@ test('待填項目不寫入食物庫、不加別名、不補營養素，即使�
   assert.deepEqual(db.foods().map(f => [f.name, f.aliases, f.proteinPer100g, f.barcode]), [['測試湯', [], null, '']]);
   db.saveMeal(meal([{ ...known, name: '測試麵', source: 'web', cache: true }])); assert.ok(db.findFood(['測試麵'])); // 對照：有熱量的照常寫入
 });
-test('一週：有待填的日子回報待填項數', t => {
+test('一週：有待填的日子回報待填項數與項目總數', t => {
   const db = createJournal(':memory:'); t.after(() => db.close());
   db.saveMeal(meal([known, pending()])); db.saveMeal(meal([pending()], { time: '18:00' })); db.saveMeal(meal([known], { day: '2026-10-01' }));
-  assert.deepEqual(db.week('2026-10-02').filter(d => d.count).map(d => [d.day, d.kcal, d.unresolved]), [['2026-10-01', 260, 0], ['2026-10-02', 260, 2]]);
+  assert.deepEqual(db.week('2026-10-02').filter(d => d.count).map(d => [d.day, d.kcal, d.unresolved, d.items]), [['2026-10-01', 260, 0, 1], ['2026-10-02', 260, 2, 3]]);
 });
 test('連勝：有待填且已知熱量未超標的日子不計入也不中斷；已知熱量已超標就中斷', t => {
   const db = createJournal(':memory:'); t.after(() => db.close()); db.updatePreferences({ goal: 1000 });
