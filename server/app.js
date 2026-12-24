@@ -34,7 +34,7 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   const origins = [origin, ...remoteOrigins];
   const remoteHosts = new Set(remoteOrigins.map(o => new URL(o).host));
   const sessions = new Map();
-  const SESSION_TTL = 24 * 3600_000, SESSION_RENEW = 3600_000;
+  const SESSION_TTL = 24 * 3600_000, COOKIE_RENEW = 3600_000;
   const pending = new Map();
   const refreshing = new Map();
   const running = new Set(); // 只收可能使用 ChatGPT 帳號的 AI 工作（朋友在 CHATGPT_SHARED 關閉時不算），登入、切換、登出只看這些
@@ -96,7 +96,7 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
     if (session && session.identity !== identity) session = null; // 不同身分的 session 一律視為不存在
     if (!session && req.method === 'GET' && req.path === '/') {
       const id = random();
-      session = { id, csrf: random(), identity, expiresAt: 0 }; // 期限與 cookie 由下面的延長步驟設定
+      session = { id, csrf: random(), identity, cookieAt: 0 }; // 期限與 cookie 由下面的延長步驟設定
       // 每個身分各有上限（擁有者 1000、朋友與未配對各 20），超過就只淘汰該身分最舊的；朋友之間另有全域上限 1000，不會動到擁有者與未配對的 session。
       const evictOldest = match => { for (const [k, s] of sessions) if (match(s)) return sessions.delete(k); };
       const isFriend = s => s.identity !== 'owner' && s.identity !== 'Unpaired';
@@ -105,10 +105,13 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
       else if (req.friend && friends >= 1000) evictOldest(isFriend);
       sessions.set(id, session);
     }
-    // 使用中的 session 持續延長（伺服器期限與 cookie 一起），閒置才會過期；距上次延長滿一小時才重送 cookie。
-    if (session && session.expiresAt < Date.now() + SESSION_TTL - SESSION_RENEW) {
+    // 閒置 24 小時才過期：伺服器期限每次要求都延長；cookie 距上次送出超過一小時才重送，所以多給一小時，最後一次使用後仍有完整的 24 小時。
+    if (session) {
       session.expiresAt = Date.now() + SESSION_TTL;
-      res.cookie('local_session', session.id, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: SESSION_TTL, secure: remote });
+      if (session.cookieAt < Date.now() - COOKIE_RENEW) {
+        session.cookieAt = Date.now();
+        res.cookie('local_session', session.id, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: SESSION_TTL + COOKIE_RENEW, secure: remote });
+      }
     }
     req.localSession = session;
     // 未配對只能開首頁、靜態檔、精簡的 /api/status 與 POST /api/pair；其他 /api、/auth（含 OAuth 回程）一律 401。
@@ -123,7 +126,9 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
   app.use(['/api', '/auth/chatgpt'], (req, res, next) => {
     // renewSession：前端（client/api.js）可換新 session 後重送。只用在這兩處，因為要求還沒有交給任何處理程式。
     if (!req.localSession) return res.status(401).json({ error: '請重新開啟首頁。', renewSession: true });
-    if (req.method !== 'GET' && (req.headers['x-csrf-token'] || req.body?.csrf) !== req.localSession.csrf)
+    // 讀取可以不帶 token；帶了就必須相符，讓舊分頁不會用別的分頁換過的 session 讀到另一本日誌。
+    const token = req.headers['x-csrf-token'] || req.body?.csrf;
+    if ((req.method !== 'GET' || token) && token !== req.localSession.csrf)
       return res.status(403).json({ error: '操作驗證失敗，請重新整理。', renewSession: true });
     next();
   });
@@ -303,7 +308,8 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
     res.json({ ok: true });
   });
   // 未配對時只回傳配對需要的欄位：不含帳號、登入身分與登入錯誤。
-  app.get('/api/status', (req, res) => req.unpaired ? res.json({ csrf: req.localSession.csrf, pairing: true, remote: req.remote }) : res.json({ csrf: req.localSession.csrf, ownerToken: !!ownerHash && !req.friend, photoQuota: req.journal?.photoQuota?.() || null, loginError: req.localSession.loginError || '', remote: req.remote, user: req.user || '', admin: !req.remote && !!listJournals,
+  // journal：這個要求使用哪一本日誌（'owner' 或朋友自己的小寫登入名稱），重啟後不變；前端換 session 時用它確認日誌沒有換。
+  app.get('/api/status', (req, res) => req.unpaired ? res.json({ csrf: req.localSession.csrf, pairing: true, remote: req.remote }) : res.json({ csrf: req.localSession.csrf, ownerToken: !!ownerHash && !req.friend, photoQuota: req.journal?.photoQuota?.() || null, loginError: req.localSession.loginError || '', remote: req.remote, user: req.user || '', journal: req.localSession.identity, admin: !req.remote && !!listJournals,
     providersReady: providersReady(req), ...(!providersReady(req) && { providersError: providersError(req) }),
     // 遠端不回傳 client ID：只給使用中的帳號（以 'active' 代稱）；ChatGPT 不開放給朋友時不給帳號。
     ...(req.remote ? { activeId: 'active', accounts: chatgptFor(req) ? accountsView(true).filter(a => a.client_id === store.data.activeId).map(a => ({ ...a, client_id: 'active' })) : [] }
