@@ -21,13 +21,13 @@ export async function verifyIdentity(token, clientId, nonce, jwks) {
 }
 
 // 連不上、或串流傳到一半斷線時，fetch 與回覆內容丟出 TypeError：標記 network，才不會和解析壞掉的回覆時的 TypeError 混在一起。
-// 更新憑證與讀取模型清單的逾時（TimeoutError）同樣是連不上；模型呼叫的逾時由 retryOnTimeout 換成自己的錯誤，不受這個標記影響。
-export const asNetwork = error => error instanceof TypeError || error?.name === 'TimeoutError' ? Object.assign(error, { network: true }) : error;
+export const asNetwork = error => error instanceof TypeError ? Object.assign(error, { network: true }) : error;
 export const markNetwork = fetcher => async (...args) => { try { return await fetcher(...args); } catch (error) { throw asNetwork(error); } };
 export async function* markBody(body) { try { yield* body; } catch (error) { throw asNetwork(error); } }
-const readJSON = response => response.json().catch(error => { throw asNetwork(error); }); // 格式錯誤（SyntaxError）不標記
 export function createOAuth(rawFetcher = fetch) {
-  const fetcher = markNetwork(rawFetcher);
+  // 這裡的要求用自己的逾時（TimeoutError），同樣是連不上；讀取內容時的格式錯誤（SyntaxError）不標記。
+  const offline = error => { throw error?.name === 'TimeoutError' ? Object.assign(error, { network: true }) : asNetwork(error); };
+  const fetcher = (...args) => rawFetcher(...args).catch(offline), readJSON = response => response.json().catch(offline);
   let discoveryPromise;
   let jwks;
   async function discovery() {
