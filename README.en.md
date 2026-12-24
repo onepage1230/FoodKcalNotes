@@ -243,20 +243,23 @@ A restore replaces the current journal with the snapshot, and anything recorded 
 
 On a new machine, do not start the service before the restore is done: the service creates an empty journal and snapshots it, which can replace the copy in `backups/` as soon as it starts. If you have already started it, use the snapshot from your external backup.
 
-Paste the whole block in the project folder. Each step runs only if the one before it succeeded. If it stops with an error or is interrupted, **do not start the service**: fix the cause and paste the whole block again. If the error came before `rm`, the current journal is unchanged, so you can also give up on the restore: delete the leftover `meals.sqlite.tmp`, if there is one, and start the service. `rm` deletes the old journal's `-wal`, which would corrupt the restored file if it stayed.
+When you bring back an older snapshot from an external backup, stop the service before you put it in `backups/`: the running service checks every hour and replaces any snapshot older than 24 hours with the current journal.
+
+The `set --` line lists the journals to restore. By default that is only the main journal, `meals.sqlite`. To restore other identities' journals, **list them all on that one line, separated by spaces, and restore them in one go**, for example `set -- meals.sqlite friends/meals-0123456789abcdef.sqlite` (see `backups/friends/` for the names). Do not run the block once per journal: it ends by starting the service, which retakes snapshots older than 24 hours and so overwrites the ones you have not restored yet.
+
+Paste the whole block in the project folder. Each step runs only if the one before it succeeded: it checks that every snapshot exists, copies all of them before it replaces any journal, and starts the service only after every journal has been replaced. If it stops with an error or is interrupted, **do not start the service**: fix the cause and paste the whole block again. If `mv` or `rm` failed, some journals may already be replaced, so you must rerun the block until it completes. If an earlier step failed, none of the current journals has changed, so you can also give up on the restore: delete the leftover `.sqlite.tmp` files, if there are any, and start the service. `rm` deletes the old journal's `-wal`, which would corrupt the restored file if it stayed.
 
 **Docker** (set `D` to `DATA_DIR` from `.env`):
 
 ```sh
 D=/volume1/docker/foodkcal/journal
-F=meals.sqlite
-sudo ls -l "$D/backups/$F" &&
+set -- meals.sqlite
+(for F in "$@"; do sudo ls -l "$D/backups/$F" || exit 1; done) &&
 sudo docker-compose stop &&
 sudo mkdir -p -m 700 "$D/friends" &&
-sudo cp "$D/backups/$F" "$D/$F.tmp" &&
+(for F in "$@"; do sudo cp "$D/backups/$F" "$D/$F.tmp" || exit 1; done) &&
 sudo chown -R 1000:1000 "$D" &&
-sudo mv -f "$D/$F.tmp" "$D/$F" &&
-sudo rm -f "$D/$F-wal" "$D/$F-shm" &&
+(for F in "$@"; do sudo mv -f "$D/$F.tmp" "$D/$F" && sudo rm -f "$D/$F-wal" "$D/$F-shm" || exit 1; done) &&
 sudo docker-compose up -d
 ```
 
@@ -264,18 +267,17 @@ sudo docker-compose up -d
 
 ```sh
 D=~/.my-chatgpt-local
-F=meals.sqlite
-ls -l "$D/backups/$F" &&
+set -- meals.sqlite
+(for F in "$@"; do ls -l "$D/backups/$F" || exit 1; done) &&
 mkdir -p -m 700 "$D/friends" &&
-cp "$D/backups/$F" "$D/$F.tmp" &&
-mv -f "$D/$F.tmp" "$D/$F" &&
-rm -f "$D/$F-wal" "$D/$F-shm" &&
+(for F in "$@"; do cp "$D/backups/$F" "$D/$F.tmp" || exit 1; done) &&
+(for F in "$@"; do mv -f "$D/$F.tmp" "$D/$F" && rm -f "$D/$F-wal" "$D/$F-shm" || exit 1; done) &&
 npm start
 ```
 
-On Windows, do the same: close the service and copy `backups\meals.sqlite` one level up as `meals.sqlite.tmp`. Once the copy has succeeded, delete `meals.sqlite`, `meals.sqlite-wal` and `meals.sqlite-shm` (skip any that do not exist), then rename `meals.sqlite.tmp` to `meals.sqlite`. Run `start.bat` only when all of this is done.
+On Windows, do the same: close the service and copy `backups\meals.sqlite` one level up as `meals.sqlite.tmp`. To restore other identities' journals, copy their files from `backups\friends\` to `friends\` in the same way, adding `.tmp`. Once every copy has succeeded, go through the journals one by one: delete `meals.sqlite`, `meals.sqlite-wal` and `meals.sqlite-shm` (skip any that do not exist), then rename `meals.sqlite.tmp` to `meals.sqlite`; do the same for the other journals. **Run `start.bat` only after every journal you want to restore has been replaced**, for the same reason as above.
 
-To restore another identity's journal, change `F` to `friends/meals-<id>.sqlite` (see `backups/friends/` for the names) and run the block once per journal. On a new machine, restore `meals.sqlite` first, because the block ends by starting the service. A new machine has no `friends/` folder; the commands create it (mode 700, owned by uid 1000 with Docker). On Windows, create it yourself.
+A new machine has no `friends/` folder; the commands create it (mode 700, owned by uid 1000 with Docker). On Windows, create it yourself.
 
 ## Privacy
 

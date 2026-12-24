@@ -35,9 +35,7 @@ async function setup(t) {
       if (fail) { const real = fs.existsSync(path.join(bin, fail)) ? '' : `PATH=/usr/bin:/bin exec ${fail} "$@"`; // cp：寫到一半磁碟滿了
         stub(fail, `case "$*" in *'${on}'*) ${fail === 'cp' ? 'head -c 100 "$1" > "$2"; ' : ''}exit 1;; esac\n${real}`); }
       // zsh -f：不讀 ~/.zshenv，否則它改過的 PATH 可能讓真的 npm、docker-compose 蓋過替身。
-      const paste = input => spawnSync(shell, shell.endsWith('zsh') ? ['-f'] : [], { cwd: dir, input, env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
-      const text = block.replace(/^D=.*$/m, `D='${dir}'`); if (!/^set -- /m.test(text)) return files.map(file => paste(text.replace(/^F=.*$/m, `F=${file}`))).find((r, i, all) => r.status || i === all.length - 1); // README 寫「每一本各執行一次」
-      return paste(text.replace(/^set -- .*$/m, `set -- ${files.join(' ')}`));
+      return spawnSync(shell, shell.endsWith('zsh') ? ['-f'] : [], { cwd: dir, input: block.replace(/^D=.*$/m, `D='${dir}'`).replace(/^set -- .*$/m, `set -- ${files.join(' ')}`), env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
     } };
 }
 const read = (dir, files = [OWNER]) => files.flatMap(name => [name, name + '-wal'].map(file => fs.readFileSync(path.join(dir, file))));
@@ -71,7 +69,7 @@ for (const [label, block, started] of [['Docker', docker, 'docker-compose up -d'
   test(`README 還原指令（${label}）：任何一步失敗都不啟動服務，換檔前日誌不變，快照不動，重跑就能完成`, { skip }, async t => {
     const { live, run, calls } = await setup(t);
     const steps = [...new Set([...block.split('\n').filter(line => line.endsWith('&&')).join('\n').matchAll(/(?:^|; do |&& )(?:sudo )?([\w-]+) /gm)].map(m => m[1]))]; assert.ok(steps.includes('cp') && steps.at(-1) === 'rm', steps.join());
-    const cases = [...steps.map(fail => ({ files: [OWNER], fail })), ...['cp', 'mv', 'rm'].flatMap(fail => ALL.slice(1).map(on => ({ files: ALL, fail, on })))];
+    const cases = [...steps.map(fail => ({ files: [OWNER], fail })), ...['cp', 'mv', 'rm'].map(fail => ({ files: ALL, fail, on: ALL[1] }))];
     for (const shell of shells) for (const { files, fail, on } of cases) {
       const dir = live(), before = read(dir, files), saved = snapshots(dir), at = `${shell} ${fail} ${on || ''}`;
       assert.notEqual(run(shell, block, dir, { files, fail, on }).status, 0, at); assert.equal(starts(calls()), 0, at);

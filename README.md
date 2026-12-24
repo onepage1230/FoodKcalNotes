@@ -237,20 +237,23 @@ ChatGPT 登入與 AI 服務設定只能在電腦上操作；手機可以記錄�
 
 換新機器時，還原完成前不要啟動服務：服務會建立空的新日誌並拍成快照，最快在啟動當下就取代 `backups/` 的那一份。已經啟動過的話，改用外部備份裡的快照。
 
-在專案資料夾貼上整段執行，每一步成功才會做下一步。中途出現錯誤或中斷時**不要啟動服務**，排除原因後重新貼上整段即可；錯誤發生在 `rm` 之前時，目前的日誌沒有改變，也可以放棄還原：刪除留下的 `meals.sqlite.tmp`（有的話），再啟動服務。`rm` 刪除的是舊日誌的 `-wal`，留著會破壞還原的檔案。
+從外部備份取回較舊的快照時，先停止服務再放進 `backups/`：服務執行中每小時會檢查，超過 24 小時的快照會被目前的日誌取代。
+
+`set --` 那一行列出要還原的日誌，預設只有主日誌 `meals.sqlite`。要還原其他身分的日誌，**全部列在同一行、用空格隔開，一次還原**，例如 `set -- meals.sqlite friends/meals-0123456789abcdef.sqlite`（檔名見 `backups/friends/`）。不要一本一本分開執行：指令最後會啟動服務，服務會重拍超過 24 小時的快照，還沒還原的那幾份就被蓋掉了。
+
+在專案資料夾貼上整段執行，每一步成功才會做下一步：先確認每一份快照都存在，全部複製好才開始換檔，全部換好才啟動服務。中途出現錯誤或中斷時**不要啟動服務**，排除原因後重新貼上整段即可。`mv` 或 `rm` 出錯時可能已經換了一部分，一定要重跑到完成；更早的步驟出錯時，目前的日誌都沒有改變，也可以放棄還原：刪除留下的 `.sqlite.tmp`（有的話），再啟動服務。`rm` 刪除的是舊日誌的 `-wal`，留著會破壞還原的檔案。
 
 **Docker**（`D` 改成 `.env` 的 `DATA_DIR`）：
 
 ```sh
 D=/volume1/docker/foodkcal/journal
-F=meals.sqlite
-sudo ls -l "$D/backups/$F" &&
+set -- meals.sqlite
+(for F in "$@"; do sudo ls -l "$D/backups/$F" || exit 1; done) &&
 sudo docker-compose stop &&
 sudo mkdir -p -m 700 "$D/friends" &&
-sudo cp "$D/backups/$F" "$D/$F.tmp" &&
+(for F in "$@"; do sudo cp "$D/backups/$F" "$D/$F.tmp" || exit 1; done) &&
 sudo chown -R 1000:1000 "$D" &&
-sudo mv -f "$D/$F.tmp" "$D/$F" &&
-sudo rm -f "$D/$F-wal" "$D/$F-shm" &&
+(for F in "$@"; do sudo mv -f "$D/$F.tmp" "$D/$F" && sudo rm -f "$D/$F-wal" "$D/$F-shm" || exit 1; done) &&
 sudo docker-compose up -d
 ```
 
@@ -258,18 +261,17 @@ sudo docker-compose up -d
 
 ```sh
 D=~/.my-chatgpt-local
-F=meals.sqlite
-ls -l "$D/backups/$F" &&
+set -- meals.sqlite
+(for F in "$@"; do ls -l "$D/backups/$F" || exit 1; done) &&
 mkdir -p -m 700 "$D/friends" &&
-cp "$D/backups/$F" "$D/$F.tmp" &&
-mv -f "$D/$F.tmp" "$D/$F" &&
-rm -f "$D/$F-wal" "$D/$F-shm" &&
+(for F in "$@"; do cp "$D/backups/$F" "$D/$F.tmp" || exit 1; done) &&
+(for F in "$@"; do mv -f "$D/$F.tmp" "$D/$F" && rm -f "$D/$F-wal" "$D/$F-shm" || exit 1; done) &&
 npm start
 ```
 
-Windows 做同樣的事：關閉服務，把 `backups\meals.sqlite` 複製到上一層並命名為 `meals.sqlite.tmp`；複製成功後，刪除 `meals.sqlite`、`meals.sqlite-wal`、`meals.sqlite-shm`（沒有就略過），再把 `meals.sqlite.tmp` 改名為 `meals.sqlite`。全部完成後才執行 `start.bat`。
+Windows 做同樣的事：關閉服務，把 `backups\meals.sqlite` 複製到上一層並命名為 `meals.sqlite.tmp`；要還原其他身分的日誌，同樣把 `backups\friends\` 裡的檔案複製到 `friends\` 並加上 `.tmp`。全部複製成功後，逐本刪除 `meals.sqlite`、`meals.sqlite-wal`、`meals.sqlite-shm`（沒有就略過），再把 `meals.sqlite.tmp` 改名為 `meals.sqlite`，其他身分的日誌也一樣。**要還原的日誌全部換好後才執行 `start.bat`**，原因同上。
 
-要還原其他身分的日誌，把 `F` 改成 `friends/meals-<id>.sqlite`（檔名見 `backups/friends/`），每一本各執行一次。換新機器時先還原 `meals.sqlite`，因為指令最後會啟動服務；新機器沒有 `friends/` 資料夾，指令會建立（權限 700，Docker 版由 uid 1000 擁有），Windows 請自行建立。
+新機器沒有 `friends/` 資料夾，指令會建立（權限 700，Docker 版由 uid 1000 擁有），Windows 請自行建立。
 
 ## 隱私
 
