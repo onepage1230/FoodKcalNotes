@@ -101,6 +101,39 @@ test('快照：清掉上次當機留下的暫存檔，即使快照仍在 24 小�
   assert.deepEqual(files(path.join(dir, 'backups')), [FRIEND, 'meals.sqlite']);
 });
 
+test('快照：清不掉的暫存檔每次只各記一行錯誤，所有日誌照常更新', async t => {
+  const { dir, make, logs, errors } = setup(t, { friend: true });
+  const stuck = ['backups/meals.sqlite.old.tmp', `backups/${FRIEND}.old.tmp`]; // 同名資料夾：rmSync 不加 recursive 一定失敗
+  for (const name of stuck) fs.mkdirSync(path.join(dir, name), { recursive: true });
+  await make().run();
+  assert.deepEqual(files(path.join(dir, 'backups')), [FRIEND, 'meals.sqlite']); assert.equal(logs.length, 1);
+  assert.equal(errors.length, 2); stuck.forEach((name, i) => assert.ok(errors[i].includes(path.join(dir, name)), errors[i]));
+});
+
+test('快照：backups/friends 是一般檔案時，只有朋友的日誌失敗', async t => {
+  const { dir, make, backup, errors } = setup(t, { friend: true });
+  fs.mkdirSync(backup('')); fs.writeFileSync(backup('friends'), '');
+  await make().run();
+  assert.deepEqual(files(path.join(dir, 'backups')), ['friends', 'meals.sqlite']);
+  assert.equal(errors.length, 1); assert.match(errors[0], /快照失敗.*friends\/meals-0123456789abcdef\.sqlite/);
+});
+
+test('快照：來源的 friends 無法讀取時，主日誌照常更新', async t => {
+  const { dir, make, errors } = setup(t);
+  fs.writeFileSync(path.join(dir, 'friends'), '');
+  await make().run();
+  assert.deepEqual(files(path.join(dir, 'backups')), ['meals.sqlite']); assert.equal(errors.length, 1);
+});
+
+test('快照：備份資料夾無法讀取時，修得好就修復權限並照常更新，與它無關的日誌不受影響', { skip: process.platform === 'win32' || process.getuid() === 0 }, async t => {
+  const { dir, make, backup, logs, errors } = setup(t);
+  fs.mkdirSync(backup('friends'), { recursive: true });
+  fs.chmodSync(backup('friends'), 0); fs.chmodSync(backup(''), 0);
+  try { await make().run(); } finally { for (const name of ['', 'friends']) fs.chmodSync(backup(name), 0o700); }
+  assert.ok(fs.existsSync(backup('meals.sqlite'))); assert.equal(logs.length, 1);
+  assert.equal(errors.length, 1); assert.ok(errors[0].includes(path.join(dir, 'backups', 'friends')), errors[0]);
+});
+
 test('快照：檔案 0600、資料夾 0700', { skip: process.platform === 'win32' }, async t => {
   const { dir, make } = setup(t, { friend: true });
   const umask = process.umask(0); try { await make().run(); } finally { process.umask(umask); }
