@@ -53,13 +53,13 @@ Architecture decision records (in Chinese) are in [`docs/decisions/`](docs/decis
 
 - **Logging**: Take a photo, pick one from your gallery, or type text (e.g. 「一碗滷肉飯，飯約150克」, "a bowl of braised pork rice, about 150 g of rice"). You can log a meal manually without setting up any AI.
 - **Barcode scanning**: The 「條碼」(barcode) button in the home input bar scans a package barcode with the camera (iPhone Safari uses the bundled WASM decoder; the camera needs `127.0.0.1` or the Tailscale HTTPS address), or you can type the 8–14 digit number. The local food library is checked first, then [Open Food Facts](https://world.openfoodfacts.org) (ODbL-licensed, community-contributed and **unverified** data). A hit shows the product name, calories and nutrients per 100 g (or 100 ml), any warnings and a link to the product's OFF page, with the whole package's net weight as the default grams (one serving if unknown); nothing is saved until you confirm. Items whose name or calories you edited are not written to the food library; unedited ones are saved together with the barcode, so the next scan of the same barcode normally hits the local library (an existing food with the same name but very different calories is a different product and does not get the barcode, so that barcode is looked up again). On a miss you can photograph the nutrition label (when the photo yields a single label-sourced item, the auto-save links the barcode to that food so the next scan hits the local library), add the item manually, or press 「用 AI 上網查這個條碼」("ask AI to search this barcode") for candidate product names (called only when pressed; finding the name and looking up its calories each count as one AI use). The barcode lookup itself never calls the AI. See [ADR 0013](docs/decisions/0013-barcode-lookup.md).
-- **Background analysis**: Runs in the background after you submit, so you can close the app; when done it is **saved as a meal automatically** (timestamped at submission) and can be edited later.
+- **Background analysis**: Runs in the background after you submit, so you can close the app; when done it is **saved as a meal automatically** (timestamped at submission) and can be edited later. If one item's calories cannot be found, the other items are still logged and that item is marked 「待填」("to fill in"); totals then read 「至少 X」("at least X") instead of counting it as 0. Enter a number, pick a library food, or look it up again to complete it. When the quota runs out, authorization expires, or the service is down, the meal is not saved and no further lookups start; it is also not saved when no item can be found.
 - **Calorie sources**: Package nutrition label → local food library → web search (verifiable citations required) → LLM estimate, with the source shown on every item. Calories = weight × kcal per 100 g ÷ 100, computed by code, never by the model.
 - **Nutrients**: Each item records protein, fat, carbohydrate, sugar (total sugars) and sodium per 100 g, also computed by code from the grams. Sources follow the same order as calories: package label, food library, web search (only values from the same cited source as the calories are used), then AI backfill. Nutrients a source lacks are backfilled together in one AI call per meal, which fills nutrients only and never changes calories. Whatever cannot be estimated stays "unknown" rather than 0, so meal and daily totals read 「至少 X g（N 項未知）」("at least X g, N items unknown"). AI-estimated numbers are marked 「估」; editing one removes the mark. Nutrients are collapsed per item by default; tap an item to view or edit them.
 - **Consistency warning**: When calories differ from "protein×4 + carbs×4 + fat×9" by more than 25% (only checked at 50 kcal per 100 g or more), a warning appears; the usual cause is a per-serving value entered as per-100 g. It only warns: it never blocks saving or edits anything.
 - **Daily nutrient goals**: The weight-loss plan derives suggested goals from the HPA's DRIs (8th edition) and national dietary guidelines, each with its basis: a protein minimum (1.1 g per kg of body weight in maintenance, 1.2 g for ages 71+; while a weight-loss plan is in progress it rises to 1.4 g/kg of the larger of your starting and current weight so it does not fall as you lose weight, with only a third of the weight above the BMI 25 reference counted and never below the maintenance value; 1.4 is indirect evidence, and people with reduced kidney function are advised to ask a doctor or dietitian first), reference ranges for fat (20–30% of calories) and carbohydrate (50–65%), a sugar maximum (10% of calories; this uses the added-sugar standard but the app records total sugars, so it may overstate), and a sodium maximum of 2,300 mg. Every goal can be overridden and restored with one tap; goals you have not overridden recompute when your weight or daily calorie target changes. The home screen shows five progress rows under calories; it flags "over" only when the known total of sugar or sodium already exceeds the maximum, and says only "may be short" for protein when some items are unknown. Goals apply from the day the feature went live, so earlier meals show no warnings; streaks still look at calories only.
-- **Result page**: Edit name, weight, kcal per 100 g, and date/time. 「以新名稱重新查詢」re-queries a single item in the background; items with 0 kcal can use 「AI 估算」("AI estimate"); 「其實是同一種」saves the recognized name as a synonym of a local food.
-- **Home**: Each day's meals and total calories, with week-by-week navigation. Streak 🔥 = the number of consecutive days, counting back from today, that "have entries and whose daily total does not exceed the target".
+- **Result page**: Edit name, weight, kcal per 100 g, and date/time. 「以新名稱重新查詢」re-queries a single item in the background; items with 0 kcal or marked 「待填」 can use 「AI 估算」("AI estimate"); 「其實是同一種」saves the recognized name as a synonym of a local food.
+- **Home**: Each day's meals and total calories, with week-by-week navigation. Streak 🔥 = the number of consecutive days, counting back from today, that "have entries and whose daily total does not exceed the target". A day with a 「待填」item whose known calories are still within the target is undecided, so it neither counts nor breaks the streak.
 - **Repeat logging**: Today's home screen lists up to 5 candidate meals you usually eat but have not logged yet. One tap saves that meal as a new meal for today (items and the grams from its most recent occurrence, at the candidate's time) without calling the AI; you can still edit it afterward on the detail page. Candidates are derived on the fly from the past 30 days of entries (meals with the same item names count as one, regardless of grams), so there is no list to maintain. On weekdays only past weekdays are counted, a meal must have been eaten at least twice, candidates are ranked by count, and the time is the median of its past times (the "usual time"). On weekends (Saturday and Sunday; public holidays are not considered) it shows what you ate most recently, regardless of weekday or weekend, at the actual time of its latest occurrence. A candidate appears only if its time is no later than now and no meal is logged within 90 minutes of it today. The exception is one sitting you have previously logged as separate meals: if you often log a sandwich and soy milk separately, the soy milk stays listed after you log the sandwich. So logging at 13:00 still shows the 10:30 breakfast, and a day with nothing logged lists breakfast and lunch together. The detail page's 「再記一次」("Log again") copies any existing meal into a new meal for today at the current time. Neither path copies the photo, writes to the food library, or backfills nutrients; each journal computes its own candidates.
 - **Weight-loss plan**: Basic info → activity level → estimated weekly loss and goal date from your daily target. Method: 1. daily expenditure TDEE = BMR (Mifflin-St Jeor) × activity factor; 2. weekly loss = (TDEE − daily target) × 7 ÷ 7,700 kcal, from which the goal date is projected (you are warned if the target is below the recommended minimum intake). The goal date and the plan line are projected from the starting weight, the start date and the daily target at the moment the plan was set, so recording weights or changing the daily target later does not move them; the progress percentage is based on weight (it drops if you regain), and the app shows how many kg you are above or below the plan line. TDEE and weekly loss are recomputed from the current weight (your latest weight record) and shown separately. Changing activity, height, age or the target weight re-estimates the goal date; press 「重新開始計劃」(restart plan) to start over from your current weight and today.
 - **AI services**: ChatGPT sign-in and a Claude API key can both be configured; they are used in order with automatic fallback.
@@ -164,7 +164,7 @@ Notes:
   - Synology defaults to `AllowTcpForwarding no`. Append `Match User <account>` and `AllowTcpForwarding yes` at the **end** of `/etc/ssh/sshd_config`, check with `sudo sshd -t`, then `sudo synosystemctl restart sshd`. Back it up first; DSM updates or changing SSH settings in the UI may overwrite it.
   - After restarting sshd, **existing SSH sessions keep the old setting**: reconnect. If a stale `ssh` still holds local port 3000, the new forward fails (check with `lsof -nP -iTCP:3000 -sTCP:LISTEN`).
   - If a proxy tool such as Surge interferes with 127.0.0.1, compare against `curl --noproxy '*'` to tell whether the proxy is intercepting.
-- Backup: `meals.sqlite` (with `-wal`, `-shm`), the plaintext `credentials.json` and `owner.token` (pairing code) in `DATA_DIR`; choose a backup destination you trust. Skipping `owner.token` is fine: a restore generates a new code and devices simply pair again.
+- Backup: copy `DATA_DIR` daily with an external tool, and restore only from its `backups/` folder. For which files to back up and the restore steps, see [Data location and backups](#data-location-and-backups).
 
 ## Letting friends use it
 
@@ -223,12 +223,61 @@ Friends do not need to join your tailnet: use Tailscale [machine sharing](https:
   master.key                    加密主金鑰（僅 Windows，DPAPI 保護）
   owner.token                   擁有者配對碼（只在 OWNER_TOKEN=1 時產生）
   meals.sqlite                  日誌：餐點、照片、設定、背景工作、本機食物庫
+  friends/                      其他 Tailscale 身分的日誌
+  backups/                      每日快照：meals.sqlite 與 friends/ 的可還原複本
 ```
 
-On Windows the folder is `%USERPROFILE%\.my-chatgpt-local`, and it can be relocated with `MEAL_JOURNAL_DATA_DIR`. `credentials.json` holds the ChatGPT sign-in credentials and Claude API key; `master.key` is the encryption master key (Windows only, DPAPI-protected); `owner.token` is the owner pairing code (created only with `OWNER_TOKEN=1`); `meals.sqlite` is the journal: meals, photos, settings, background jobs, and the local food library.
+On Windows the folder is `%USERPROFILE%\.my-chatgpt-local`, and it can be relocated with `MEAL_JOURNAL_DATA_DIR`. `credentials.json` holds the ChatGPT sign-in credentials and Claude API key; `master.key` is the encryption master key (Windows only, DPAPI-protected); `owner.token` is the owner pairing code (created only with `OWNER_TOKEN=1`); `meals.sqlite` is the journal: meals, photos, settings, background jobs, and the local food library; `friends/` holds the journals of other Tailscale identities; `backups/` holds the daily snapshots, restorable copies of `meals.sqlite` and `friends/`.
 
-- 設定 → 匯出日誌與食物備份 (Settings → Export journal and food backup) downloads a JSON file (credentials not included). For a full backup, stop the service and copy the `.sqlite` file (along with `-wal` and `-shm`).
-- If credentials can't be decrypted on Windows after switching computers or user accounts: delete `credentials.json` and `master.key`, then sign in / set the API key again. The journal is unaffected.
+- 設定 → 匯出日誌與食物備份 (Settings → Export journal and food backup) downloads a JSON file (credentials not included).
+- The service writes a daily snapshot of every journal to `backups/`. At startup it takes one if there is none or the last one is at least 24 hours old, and it checks again every hour. A new snapshot replaces the previous one only after it passes a check. If a snapshot fails, the previous one stays and the service log prints 日誌快照失敗 (journal snapshot failed) with the reason.
+- **Do not restore from a `meals.sqlite` that was copied while the service was running.** It and its `-wal` were not copied at the same instant, so the database can be corrupt without any warning. A snapshot is a single file and does not have this problem.
+- Files to back up: `backups/`, `credentials.json`, and `owner.token` (when pairing is on). The last two are plain text on macOS/Linux, so choose a backup destination you trust. You can also leave them out: after a restore, sign in to the AI services and pair your devices again. Backing up the whole folder works too; to save space, exclude the top-level `meals.sqlite*` and `friends/`.
+- On Windows, `credentials.json` is encrypted. Back it up together with `master.key`, or leave both out and sign in again after a restore; with `credentials.json` alone the service does not start. `master.key` is protected by DPAPI, so only the same Windows user on the same computer can open it.
+- Only the latest snapshot of each journal is kept, so disk use is about twice the size of the journals. Older versions are up to your external backup tool.
+- If credentials can't be decrypted on Windows after switching computers or user accounts, or reinstalling Windows: delete `credentials.json` and `master.key`, then sign in / set the API key again. The journal is unaffected.
+
+#### Restore from a snapshot
+
+A restore replaces the current journal with the snapshot, and anything recorded after the snapshot is lost. To keep the current file, copy it (and its `-wal`, if there is one) elsewhere after you stop the service.
+
+On a new machine, do not start the service before the restore is done: the service creates an empty journal and snapshots it, which can replace the copy in `backups/` as soon as it starts. If you have already started it, use the snapshot from your external backup.
+
+When you bring back an older snapshot from an external backup, stop the service before you put it in `backups/`: the running service checks every hour and replaces any snapshot older than 24 hours with the current journal.
+
+The `set --` line lists the journals to restore. By default that is only the main journal, `meals.sqlite`. To restore other identities' journals, **list them all on that one line, separated by spaces, and restore them in one go**, for example `set -- meals.sqlite friends/meals-0123456789abcdef.sqlite` (see `backups/friends/` for the names). Do not run the block once per journal: it ends by starting the service, which retakes snapshots older than 24 hours and so overwrites the ones you have not restored yet.
+
+Paste the whole block in the project folder. Each step runs only if the one before it succeeded: it checks that every snapshot exists, copies all of them before it replaces any journal, and starts the service only after every journal has been replaced. If it stops with an error or is interrupted, **do not start the service**: fix the cause and paste the whole block again. If `mv` or `rm` failed, some journals may already be replaced, so you must rerun the block until it completes. If an earlier step failed, none of the current journals has changed, so you can also give up on the restore: delete the leftover `.sqlite.tmp` files, if there are any, and start the service. `rm` deletes the old journal's `-wal`, which would corrupt the restored file if it stayed.
+
+**Docker** (set `D` to `DATA_DIR` from `.env`):
+
+```sh
+D=/volume1/docker/foodkcal/journal
+set -- meals.sqlite
+(for F in "$@"; do sudo ls -l "$D/backups/$F" || exit 1; done) &&
+sudo docker-compose stop &&
+sudo mkdir -p -m 700 "$D/friends" &&
+(for F in "$@"; do sudo cp "$D/backups/$F" "$D/$F.tmp" || exit 1; done) &&
+sudo chown -R 1000:1000 "$D" &&
+(for F in "$@"; do sudo mv -f "$D/$F.tmp" "$D/$F" && sudo rm -f "$D/$F-wal" "$D/$F-shm" || exit 1; done) &&
+sudo docker-compose up -d
+```
+
+**Local run** (macOS/Linux; first press `Ctrl+C` in the window that runs the service):
+
+```sh
+D=~/.my-chatgpt-local
+set -- meals.sqlite
+(for F in "$@"; do ls -l "$D/backups/$F" || exit 1; done) &&
+mkdir -p -m 700 "$D/friends" &&
+(for F in "$@"; do cp "$D/backups/$F" "$D/$F.tmp" || exit 1; done) &&
+(for F in "$@"; do mv -f "$D/$F.tmp" "$D/$F" && rm -f "$D/$F-wal" "$D/$F-shm" || exit 1; done) &&
+npm start
+```
+
+On Windows, do the same: close the service and copy `backups\meals.sqlite` one level up as `meals.sqlite.tmp`. To restore other identities' journals, copy their files from `backups\friends\` to `friends\` in the same way, adding `.tmp`. Once every copy has succeeded, go through the journals one by one: delete `meals.sqlite`, `meals.sqlite-wal` and `meals.sqlite-shm` (skip any that do not exist), then rename `meals.sqlite.tmp` to `meals.sqlite`; do the same for the other journals. **Run `start.bat` only after every journal you want to restore has been replaced**, for the same reason as above.
+
+A new machine has no `friends/` folder; the commands create it (mode 700, owned by uid 1000 with Docker). On Windows, create it yourself.
 
 ## Privacy
 

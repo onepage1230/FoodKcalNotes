@@ -4,16 +4,18 @@ import { createServer, request as httpRequest } from 'node:http';
 import { generateKeyPair, SignJWT } from 'jose';
 import { createApp, allowedModel, contentSecurityPolicy } from '../server/app.js';
 import { modelInfo } from './helpers/claude-models.js';
-import { verifyIdentity, ISSUER } from '../server/oauth.js';
+import { verifyIdentity, createOAuth, ISSUER } from '../server/oauth.js';
 import { readSSE } from '../server/sse.js';
 import { createJournal } from '../server/journal.js';
 import { createBarcodeLookup, CACHE_MAX } from '../server/barcode.js';
 import { withBarcode } from '../client/barcode-view.js';
+import { createApi } from '../client/api.js';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadOwnerToken } from '../server/storage.js';
+import { createSnapshots } from '../server/snapshot.js';
 
 async function fixture(t, extra = {}) {
   const account = { client_id: 'oaiapp_test', subject: 'user-1', access_token: 'old-test-token',
@@ -48,12 +50,12 @@ async function fixture(t, extra = {}) {
   const server = createServer();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const journal = createJournal(':memory:');
-  t.after(() => journal.close());
+  const journal = extra.journal || createJournal(':memory:'); // extra.journal：同一本日誌的另一次啟動，由建立它的人關閉
+  if (!extra.journal) t.after(() => journal.close());
   const friends = new Map();
   const journalFor = login => { if (!friends.has(login)) { const j = createJournal(':memory:', { foods: journal, photoLimit: extra.friendPhotoLimit || 0 }); t.after(() => j.close()); extra.onFriend?.(j); friends.set(login, j); } return friends.get(login); };
-  const { app, errors, pending } = createApp({ store, origin, oauth, fetcher, journal, ...extra,
-    remoteOrigins: ['https://pc.example.ts.net'], ownerLogin: 'owner@example.com', journalFor,
+  const { app, errors, pending } = createApp({ store, origin, oauth, fetcher, journal, ownerLogin: 'owner@example.com', ...extra,
+    remoteOrigins: ['https://pc.example.ts.net'], journalFor,
     listJournals: () => [{ id: 'owner', login: 'owner@example.com', owner: true, journal }, ...[...friends].map(([login, j]) => { j.setMeta('login', login); return { id: login.replace(/[^a-z]/g, ''), login, owner: false, journal: j }; })] });
   app.get('/', (req, res) => res.send('test'));
   app.use(errors); server.on('request', app);
@@ -335,6 +337,116 @@ test('自動保存失敗時工作記為 error 並保留結果', async t => {
   const job = await f.analyze({ model: 'gpt-5.6-terra', text: '飯' });
   assert.deepEqual([job.status, job.error, job.mealId, job.result.items[0].name], ['error', '每餐需要 1～30 項食物。', '', '測試飯']);
 });
+// 一餐多項、其中一項查不到（待填，ADR 0005）：names 是辨識結果，lookup(food) 回覆每項的估算。
+const mealReply = (names, lookup) => body => Array.isArray(body.input[0].content) ? JSON.stringify({ name: '合菜', items: names.map(name => ({ name, grams: 100 })) })
+  : JSON.stringify(lookup(JSON.parse(body.input[0].content).food));
+const guess = (kcalPer100g, notes = '估') => ({ kcalPer100g, sourceUrl: '', sourceTitle: '', notes });
+test('背景分析：一項查不到仍存成餐點並標為待填；重新查詢失敗不動它，成功就清除待填；再記一次保留待填', async t => {
+  const f = await fixture(t); const body = { model: 'gpt-5.6-terra', fallback: 'llm' };
+  f.calls.reply = mealReply(['甲菜', '乙菜', '丙菜'], food => guess(food === '乙菜' ? null : 100));
+  const job = await f.analyze({ ...body, text: '合菜' }); assert.equal(job.status, 'done');
+  const load = async id => (await f.request('/api/meals/' + id)).json(); const meal = await load(job.mealId);
+  assert.deepEqual(meal.items.map(i => [i.name, i.grams, i.kcalPer100g, !!i.unresolved]), [['甲菜', 100, 100, false], ['乙菜', 100, null, true], ['丙菜', 100, 100, false]]);
+  assert.equal(meal.kcal, 200); assert.ok(job.result.warnings.some(w => w.includes('乙菜'))); assert.deepEqual(f.journal.foods(), []);
+  const copy = await (await f.request(`/api/meals/${meal.id}/repeat`, {})).json(); assert.equal(copy.items[1].unresolved, true);
+  const relookup = () => f.analyze({ ...body, mealId: meal.id, itemId: meal.items[1].id, name: '乙菜' }, undefined, '/api/jobs/relookup');
+  const failed = await relookup(); assert.equal(failed.status, 'error'); assert.match(failed.error, /無法估計「乙菜」/);
+  assert.deepEqual((await load(meal.id)).items, meal.items);
+  f.calls.reply = () => JSON.stringify(guess(80)); assert.equal((await relookup()).status, 'done');
+  const after = await load(meal.id); assert.deepEqual([after.kcal, after.items[1].kcalPer100g, !!after.items[1].unresolved], [280, 80, false]);
+});
+test('單項 AI 估算：唯一的食物查不到就回報錯誤；拆成多項時查不到的那項標為待填', async t => {
+  const f = await fixture(t); const estimate = () => f.request('/api/estimate', { model: 'gpt-5.6-terra', fallback: 'llm', name: '套餐' });
+  f.calls.reply = mealReply(['甲菜'], () => guess(null));
+  const single = await estimate(); assert.notEqual(single.status, 200); assert.match((await single.json()).error, /無法估計「甲菜」/);
+  f.calls.reply = mealReply(['甲菜', '乙菜'], food => guess(food === '乙菜' ? null : 100));
+  const multi = await estimate(); assert.equal(multi.status, 200); assert.deepEqual((await multi.json()).items.map(i => !!i.unresolved), [false, true]);
+});
+// ChatGPT 端：辨識立即回覆；查「乙菜」回 429，其他項目等到被中止（或 200 毫秒後才回覆）。asked 記錄問過的食物。
+function stallingFetcher(names, asked, status = 429) {
+  return async (url, { body, signal }) => {
+    if (url.endsWith('/models')) return Response.json({ models: [{ slug: 'gpt-5.6-terra', display_name: 'Test model', visibility: 'list' }] });
+    const { input: [{ content }] } = JSON.parse(body); const food = Array.isArray(content) ? null : JSON.parse(content).food; if (food) asked.push(food);
+    const text = food ? JSON.stringify(guess(100)) : JSON.stringify({ name: '合菜', items: names.map(name => ({ name, grams: 100 })) });
+    if (food === '乙菜' && status) return Response.json({ error: { code: 'usage_limit_reached' } }, { status });
+    if (food) await new Promise((resolve, reject) => { const timer = setTimeout(resolve, 200); signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }); });
+    return new Response('data: ' + JSON.stringify({ type: 'response.completed', response: { output: [{ type: 'message', content: [{ type: 'output_text', text }] }] } }) + '\n\n');
+  };
+}
+const eightDishes = [...'甲乙丙丁戊己庚辛'].map(c => c + '菜');
+test('背景分析遇到額度錯誤：保留原訊息，之後不再呼叫；被中止的查詢不會改送下一個 AI 服務', async t => {
+  const asked = [], claude = claudeMock(); claude.error = Object.assign(new Error('Claude 額度用完（HTTP 429）'), { status: 429 });
+  const f = await fixture(t, { fetcher: stallingFetcher(eightDishes, asked), anthropicFactory: claude.factory });
+  assert.equal((await providers(f, { providers: [{ id: 'chatgpt', enabled: true }, { id: 'claude', enabled: true }], claudeApiKey: 'sk-ant-test' })).status, 200);
+  const job = await f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(job.status, 'error'); assert.match(job.error, /HTTP 429/); assert.equal(job.mealId, '');
+  assert.deepEqual(asked.sort(), ['丙菜', '乙菜', '甲菜']);
+  assert.equal(claude.calls.length, 1); assert.match(JSON.stringify(claude.calls[0].messages), /乙菜/);
+});
+// 查「乙菜」時連不上（fetch 丟出 TypeError）或回覆壞掉（content 夾 null，解析時也是 TypeError）。
+test('連不上服務才算整體錯誤；回覆結構壞掉只影響那一項', async t => {
+  const body = { model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' };
+  const f = await fixture(t); const normal = mealReply(['甲菜', '乙菜'], () => guess(100));
+  f.calls.reply = request => JSON.stringify(request).includes('乙菜') ? [{ type: 'message', content: [null] }] : normal(request);
+  const broken = await f.analyze(body); assert.deepEqual([broken.status, broken.result?.items.map(i => !!i.unresolved)], ['done', [false, true]]);
+  const asked = [], stalling = stallingFetcher(eightDishes, asked, 0);
+  const g = await fixture(t, { fetcher: async (url, options) => { if (options.body?.includes('\\"乙菜\\"')) throw new TypeError('fetch failed'); return stalling(url, options); } });
+  const offline = await g.analyze(body); assert.deepEqual([offline.status, offline.error, offline.mealId, asked], ['error', '連線失敗，請檢查網路後重試。', '', ['甲菜', '丙菜']]);
+});
+test('回覆傳到一半斷線（讀取串流時的 TypeError）：與連不上相同，是整體錯誤', async t => {
+  const asked = [], stalling = stallingFetcher(eightDishes, asked, 0);
+  const f = await fixture(t, { fetcher: async (url, options) => options.body?.includes('\\"乙菜\\"')
+    ? new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"{"}\n\n')); }, pull(c) { c.error(new TypeError('terminated')); } })) : stalling(url, options) });
+  const job = await f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
+  assert.deepEqual([job.status, job.error, job.mealId, asked], ['error', '連線失敗，請檢查網路後重試。', '', ['甲菜', '丙菜']]);
+});
+test('更新 ChatGPT 憑證時連不上：同樣是整體錯誤', async t => {
+  const f = await fixture(t, { oauth: createOAuth(async () => { throw new TypeError('fetch failed'); }), fetcher: async (url, options) => { const response = await stallingFetcher(['甲菜', '乙菜'], [], 0)(url, options); f.account.expiresAt = options.body ? 0 : Date.now() + 9e6; return response; } });
+  f.account.expiresAt = Date.now() + 9e6; const job = await f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
+  assert.deepEqual([job.status, job.error], ['error', '連線失敗，請檢查網路後重試。']);
+});
+// 真的 HTTP 伺服器扮演 OpenAI 登入端：fault(路徑, 內容, 回應) 回傳 true 代表自己處理這次回應（/d 登入設定、/t 憑證）。
+async function authServer(t, fault) {
+  const bodies = { '/d': { issuer: ISSUER, authorization_endpoint: `${ISSUER}/a`, token_endpoint: `${ISSUER}/t`, jwks_uri: `${ISSUER}/j` }, '/t': { access_token: 'new-test-token', expires_in: 3600, scope: 'chatgpt.tokens.use.direct' } };
+  const server = createServer((req, res) => { req.resume(); const text = JSON.stringify(bodies[req.url]); if (fault(req.url, text, res)) return; res.end(text); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  return createOAuth((url, options) => fetch(`http://127.0.0.1:${server.address().port}${String(url).endsWith('/t') ? '/t' : '/d'}`, options));
+}
+const cutAt = path => (url, text, res) => { if (url !== path) return false; res.writeHead(200, { 'Content-Length': text.length }); res.write(text.slice(0, 5)); setTimeout(() => res.socket.destroy(), 20); return true; };
+// 甲菜在食物庫、乙菜要查；辨識完成後 ChatGPT 憑證到期，查乙菜前要更新。
+async function expiring(t, oauth, lookup) {
+  const f = await fixture(t, { oauth, fetcher: async (url, options) => { const recognizing = options.body && Array.isArray(JSON.parse(options.body).input[0].content);
+    if (options.body && !recognizing && lookup) return lookup(url, options);
+    const response = await stallingFetcher(['甲菜', '乙菜'], [], 0)(url, options); if (recognizing) f.account.expiresAt = 0; return response; } });
+  f.journal.putFood({ name: '甲菜', kcalPer100g: 100, source: 'manual', ...FILL }); f.account.expiresAt = Date.now() + 9e6;
+  const job = await f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
+  return [job.status, job.error, f.journal.recentMeals().map(m => m.items.map(i => [i.name, !!i.unresolved]))];
+}
+test('更新 ChatGPT 憑證時，回應內容讀到一半斷線：整餐失敗，不把查不到的項目存成待填', async t => {
+  for (const path of ['/d', '/t']) assert.deepEqual(await expiring(t, await authServer(t, cutAt(path))), ['error', '連線失敗，請檢查網路後重試。', []], path);
+});
+test('更新 ChatGPT 憑證：斷線標記為網路錯誤，JSON 格式錯誤不標', async t => {
+  const refresh = async fault => (await authServer(t, fault)).refresh({ client_id: 'c', refresh_token: 'fake' });
+  for (const path of ['/d', '/t']) {
+    await assert.rejects(refresh(cutAt(path)), { network: true }, path);
+    await assert.rejects(refresh((url, text, res) => url === path && !!res.end('不是 JSON')), error => error instanceof SyntaxError && !error.network, path);
+  }
+  assert.equal((await refresh(() => false)).access_token, 'new-test-token');
+});
+test('更新 ChatGPT 憑證逾時：整餐失敗；模型呼叫逾時仍只影響那一項', async t => {
+  const real = AbortSignal.timeout; t.mock.method(AbortSignal, 'timeout', ms => real.call(AbortSignal, Math.ceil(ms / 300))); // 所有逾時等比縮短（更新憑證 67、100 毫秒，模型呼叫 500 毫秒），伺服器收到要求後不回應
+  for (const path of ['/d', '/t']) assert.deepEqual(await expiring(t, await authServer(t, url => url === path)), ['error', '連線失敗，請檢查網路後重試。', []], path);
+  const stuck = (url, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  assert.deepEqual(await expiring(t, await authServer(t, () => false), stuck), ['done', '', [[['甲菜', false], ['乙菜', true]]]]);
+});
+test('分析途中使用者停止（登出）：工作顯示「分析已停止。」，不存餐點', async t => {
+  const asked = []; const f = await fixture(t, { fetcher: stallingFetcher(eightDishes, asked, 0) });
+  const running = f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
+  while (asked.length < 3) await new Promise(resolve => setTimeout(resolve, 5));
+  await f.request('/api/logout', {}); const job = await running;
+  assert.deepEqual([job.status, job.error, job.mealId, asked.length], ['error', '分析已停止。', '', 3]);
+});
 test('伺服器重啟時把執行中的工作標記為錯誤', t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'jobs-test-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const filename = path.join(dir, 'test.sqlite'); let db = createJournal(filename);
@@ -413,6 +525,18 @@ test('背景重新查詢：只查這一項並改寫已存餐點，保留重量�
   const gone = await relookup({ name: '另一種排骨' });
   assert.deepEqual([gone.status, gone.error], ['error', '品項已被刪除。']);
   assert.deepEqual((await (await f.request('/api/meals/' + meal.id)).json()).items.map(i => i.id), ['x2']);
+});
+test('重新查詢期間使用者已存下自己的決定（填熱量、選食物庫、改名）：晚到的結果不覆蓋；只改克數則照常更新', async t => {
+  const f = await fixture(t); const foodId = f.journal.putFood({ name: '家常豆腐', kcalPer100g: 110, source: 'manual' });
+  const during = async patch => {
+    const { id } = f.journal.saveMeal({ name: '午餐', day: '2026-10-02', time: '12:00', photo: '', items: [{ id: 'x1', name: '神秘豆腐', grams: 80, kcalPer100g: null, unresolved: true }] });
+    f.calls.reply = () => { const now = f.journal.meal(id); f.journal.saveMeal({ ...now, items: [{ ...now.items[0], ...patch }] }); return JSON.stringify(guess(200)); };
+    const job = await f.analyze({ model: 'gpt-5.6-terra', fallback: 'llm', mealId: id, itemId: 'x1', name: '神秘豆腐' }, undefined, '/api/jobs/relookup');
+    const [i] = f.journal.meal(id).items; return [job.status, i.name, i.grams, i.kcalPer100g];
+  };
+  assert.deepEqual(await during({ kcalPer100g: 45 }), ['error', '神秘豆腐', 80, 45]); assert.deepEqual(await during({ kcalPer100g: 0 }), ['error', '神秘豆腐', 80, 0]);
+  assert.deepEqual(await during({ name: '家常豆腐', kcalPer100g: 110, foodId, matched: true }), ['error', '家常豆腐', 80, 110]);
+  assert.deepEqual(await during({ name: '嫩豆腐' }), ['error', '嫩豆腐', 80, null]); assert.deepEqual(await during({ grams: 95 }), ['done', '神秘豆腐', 95, 200]);
 });
 // ticket 07：重新查詢與單項 AI 估算帶上營養素
 const FILL = { proteinPer100g: 2.5, fatPer100g: 0.3, carbsPer100g: 28, sugarPer100g: 0, sodiumMgPer100g: 1 };
@@ -573,6 +697,11 @@ test('管理員檢視：本機可唯讀瀏覽所有日誌，遠端（含擁有�
     assert.equal((await (await f.request('/api/status', null, remote(login))).json()).admin, false);
   }
   assert.equal((await f.request('/api/admin/journals/nope')).status, 404);
+  // 待填：統計涵蓋整本日誌，不受列表筆數限制。
+  for (const time of ['09:00', '10:00']) await f.request('/api/meals', { ...meal, time, items: [...meal.items, { name: '謎', grams: 50, kcalPer100g: null, unresolved: true }] }, remote('friend@example.com'));
+  const totals = s => [s.kcalTotal, s.unresolved, s.items];
+  assert.deepEqual(totals((await (await f.request('/api/admin/journals')).json()).journals[1]), [225, 2, 5]);
+  assert.deepEqual(totals((await (await f.request(`/api/admin/journals/${list[1].id}?limit=1`)).json()).stats), [225, 2, 5]);
 });
 test('食物庫在 app 內唯讀：沒有新增、匯入路由，朋友讀到共用庫', async t => {
   const f = await fixture(t); f.journal.putFood({ name: '測試飯', kcalPer100g: 130, source: 'web' });
@@ -1356,6 +1485,158 @@ test('OWNER_TOKEN：重啟後以同一個 token 建立的 app 接受舊 cookie�
   assert.equal(unpair.status, 200); assert.match(setCookie(unpair), /^owner_token=;.*Expires=Thu, 01 Jan 1970/);
   assert.equal((await restarted.request('/api/status', undefined, h)).status, 401); // 這個 session 也一併刪除
 });
+// 長時間開著的分頁：clock(小時) 把伺服器時間移到測試開始後的第幾小時。
+function hours(t) { const start = Date.now(); t.mock.timers.enable({ apis: ['Date'], now: start }); return h => t.mock.timers.setTime(start + h * 3600_000); }
+// 模擬一個瀏覽器：分頁共用 cookie 與 Web Locks，各自記住 CSRF；sent 記錄送出的要求，b.server 可換成重啟後的伺服器。
+// hook(階段, 要求)：在送出前（send）與瀏覽器收到回應、寫入 cookie 前（arrive）暫停，用來排定先後。
+async function browser(f, { base = {}, jar = new Map() } = {}) {
+  let last = Promise.resolve(); const locks = { request: (name, run) => { const result = last.then(run); last = result.catch(() => {}); return result; } };
+  const b = { server: f, jar, base, sent: [], count: x => b.sent.filter(s => s === x).length };
+  b.tab = async ({ hook = async () => {} } = {}) => {
+    const fetcher = async (url, { method = 'GET', headers = {}, body } = {}) => {
+      const name = `${method} ${url}`; b.sent.push(name); await hook('send', name);
+      const res = await b.server.request(url, body && JSON.parse(body), { method, ...base, ...headers, cookie: [...jar].map(c => c.join('=')).join('; ') });
+      await hook('arrive', name);
+      for (const c of res.headers.getSetCookie()) { const [, name, value] = /^([^=]+)=([^;]*)/.exec(c); jar.set(name, value); }
+      return res;
+    };
+    const csrf = { current: '' }; const api = createApi({ csrf, onPairing: () => b.sent.push('配對畫面'), fetcher, locks });
+    await fetcher('/'); csrf.current = (await api('/api/status')).csrf; return api;
+  };
+  return b;
+}
+
+test('session 持續使用就延長：第 23 小時用過，第 24.1 小時仍有效，cookie 也一起延長；閒置超過 24 小時才失效', async t => {
+  const clock = hours(t); const f = await fixture(t);
+  const friend = { ...tsRemote('friend@example.com') }; friend.cookie = setCookie(await f.request('/', undefined, { ...friend, cookie: '' })).split(';')[0];
+  assert.equal(setCookie(await f.request('/api/status')), ''); // 剛取得的 session 不必每次重送 cookie
+  clock(23);
+  const used = await f.request('/api/status'); assert.equal(used.status, 200);
+  const cookie = setCookie(used); assert.ok(cookie.startsWith(f.cookie + ';')); // 同一個 session，只延長期限
+  assert.match(cookie, /Max-Age=90000;/); assert.match(cookie, /Path=\//); assert.match(cookie, /HttpOnly/); assert.match(cookie, /SameSite=Lax/); assert.doesNotMatch(cookie, /Secure/);
+  assert.match(setCookie(await f.request('/api/status', undefined, friend)), /Secure/);
+  assert.equal(setCookie(await f.request('/api/status')), '');
+  clock(24.1); assert.equal((await f.request('/api/meals', meal)).status, 200);
+  clock(24.1 + 24.1);
+  const expired = await f.request('/api/status'); assert.equal(expired.status, 401); assert.equal((await expired.json()).renewSession, true);
+});
+test('節流期間最後一次使用後，session 與 cookie 都還能閒置 24 小時', async t => {
+  const clock = hours(t); const f = await fixture(t); const created = await f.request('/', undefined, { cookie: '' });
+  const h = { cookie: setCookie(created).split(';')[0] }, cookieHours = Number(/Max-Age=(\d+)/.exec(setCookie(created))[1]) / 3600;
+  clock(50 / 60); const used = await f.request('/api/status', undefined, h);
+  assert.equal(used.status, 200); assert.equal(setCookie(used), ''); // 沒有重送 cookie，所以取得時的 cookie 就要夠久
+  assert.ok(cookieHours >= 50 / 60 + 24, `cookie 只有 ${cookieHours} 小時`);
+  clock(50 / 60 + 23.9); assert.equal((await f.request('/api/status', undefined, h)).status, 200);
+});
+test('重新開啟首頁也會延長 session', async t => {
+  const clock = hours(t); const f = await fixture(t);
+  clock(23); const cookie = setCookie(await f.request('/'));
+  clock(24.1); assert.equal((await f.request('/api/status')).status, 200); assert.ok(cookie.startsWith(f.cookie + ';'));
+});
+test('放了超過 24 小時的分頁：送出餐點時自動換新 session 並重送，只記錄一次', async t => {
+  const clock = hours(t); const f = await fixture(t); const b = await browser(f); const api = await b.tab();
+  clock(25); b.sent.length = 0;
+  assert.equal((await api('/api/meals', meal)).name, meal.name);
+  assert.deepEqual(b.sent, ['POST /api/meals', 'GET /', 'GET /api/status', 'POST /api/meals']);
+  assert.equal(f.journal.meals(day).length, 1);
+});
+test('兩個分頁：一個分頁換了 session，另一個分頁的舊 CSRF 也能更新並重送', async t => {
+  const clock = hours(t); const f = await fixture(t); const b = await browser(f); const first = await b.tab(), second = await b.tab();
+  clock(25); await first('/api/meals', meal);
+  await second('/api/meals', { ...meal, name: '第二個分頁' });
+  assert.deepEqual(f.journal.meals(day).map(m => m.name).sort(), ['第二個分頁', meal.name].sort());
+});
+test('兩個分頁同時換 session：兩筆餐點都寫入，各一次', async t => {
+  const clock = hours(t); const f = await fixture(t); const b = await browser(f);
+  const event = () => Promise.withResolvers(), firstHome = event(), secondRefused = event(), firstStatus = event(), secondHome = event();
+  let racing = false, secondRenewing = false;
+  // 第二個分頁在第一個分頁送出 GET / 之後、收到新 cookie 之前得知要換 session；若它也直接送出 GET /，新 cookie 會在第一個分頁取得 CSRF 之後、重送之前覆寫。
+  const first = await b.tab({ hook: async (stage, name) => { if (!racing) return;
+    if (stage === 'send' && name === 'GET /') firstHome.resolve();
+    if (stage === 'arrive' && name === 'GET /') { await secondRefused.promise; await new Promise(setImmediate); }
+    if (stage === 'arrive' && name === 'GET /api/status') { firstStatus.resolve(); if (secondRenewing) { await secondHome.promise; await new Promise(setImmediate); } } } });
+  const second = await b.tab({ hook: async (stage, name) => { if (!racing) return;
+    if (stage === 'arrive' && name === 'POST /api/meals') { await firstHome.promise; secondRefused.resolve(); }
+    if (stage === 'send' && name === 'GET /') secondRenewing = true;
+    if (stage === 'arrive' && name === 'GET /') { await firstStatus.promise; secondHome.resolve(); } } });
+  clock(26); racing = true; b.sent.length = 0;
+  const results = await Promise.allSettled([first('/api/meals', meal), second('/api/meals', { ...meal, name: '第二個分頁' })]);
+  assert.deepEqual(results.map(r => r.reason?.message || r.status), ['fulfilled', 'fulfilled']);
+  assert.deepEqual(f.journal.meals(day).map(m => m.name).sort(), ['第二個分頁', meal.name].sort());
+  assert.equal(b.count('POST /api/meals'), 4); // 各送一次、各重送一次
+});
+test('AI 服務未登入的 401 不換 session', async t => {
+  const f = await fixture(t); f.account.access_token = ''; const b = await browser(f); const api = await b.tab(); b.sent.length = 0;
+  await assert.rejects(api('/api/analyze', { model: '', text: '飯' }), { status: 401 });
+  await assert.rejects(api('/api/models'), { status: 401 });
+  assert.deepEqual(b.sent, ['POST /api/analyze', 'GET /api/models']);
+});
+test('OWNER_TOKEN：配對失效的分頁不論 session 是否過期都回到配對畫面，餐點不寫入', async t => {
+  const clock = hours(t); const f = await fixture(t, { ownerToken: OWNER });
+  for (const [at, call] of [[0, api => api('/api/meals', meal)], [25, api => api('/api/meals', meal)], [50, api => api('/api/status')]]) {
+    const b = await browser(f, { jar: new Map([['owner_token', OWNER]]) }); const api = await b.tab();
+    clock(at); b.jar.delete('owner_token'); b.sent.length = 0;
+    await assert.rejects(call(api), /尚未配對/); assert.equal(b.sent.at(-1), '配對畫面'); assert.equal(b.count('GET /'), at === 50 ? 1 : 0);
+  }
+  assert.equal(f.journal.meals(day).length, 0);
+});
+// 擁有者的分頁開著時，瀏覽器改用朋友的 Tailscale 身分；朋友的日誌已有一筆餐點。
+async function switched(t, options) {
+  const f = await fixture(t), friend = tsRemote('friend@example.com'); await f.request('/api/meals', { ...meal, name: '朋友午餐' }, friend);
+  const b = await browser(f, { base: tsRemote('owner@example.com') }); const api = await b.tab(options); Object.assign(b.base, friend); b.sent.length = 0;
+  return { f, b, api, refused: async () => {
+    for (const call of [() => api(journalUrl), () => api('/api/meals', meal), () => api(journalUrl), () => api('/api/status'), () => api('/api/meals', meal)]) await assert.rejects(call(), /身分已變更/);
+    assert.equal(f.journal.meals(day).length, 0);
+    assert.deepEqual((await (await f.request(journalUrl, undefined, friend)).json()).meals.map(m => m.name), ['朋友午餐']);
+  } };
+}
+const journalUrl = `/api/journal?day=${day}`;
+test('換了 Tailscale 身分的分頁：之後的讀取與寫入全部拒絕，換回原身分也要重新載入', async t => {
+  const { b, refused } = await switched(t);
+  await refused(); Object.assign(b.base, tsRemote('owner@example.com')); await refused();
+});
+test('換了 Tailscale 身分的分頁：換 session 途中送出的讀取也拿不到另一本日誌', async t => {
+  const seen = Promise.withResolvers(); let api, during, renewing = false;
+  const s = await switched(t, { hook: async (stage, name) => { if (!renewing) return;
+    if (stage === 'send' && name === 'GET /api/status') { during ??= Promise.allSettled([api(journalUrl)]); await seen.promise; } // 此時已換成新身分的 cookie，尚未比對
+    if (stage === 'arrive' && name === `GET ${journalUrl}`) seen.resolve(); } });
+  api = s.api; renewing = true;
+  await assert.rejects(api('/api/meals', meal), /身分已變更/);
+  assert.match(String((await during)[0].reason), /身分已變更/); await s.refused();
+});
+test('換了 Tailscale 身分的分頁：換 session 途中斷線、或由另一個分頁換掉 cookie，之後仍拒絕讀寫', async t => {
+  let offline = false;
+  const cut = await switched(t, { hook: async (stage, name) => { if (offline && name === 'GET /api/status') { offline = false; throw new TypeError('斷線'); } } });
+  offline = true; await assert.rejects(cut.api('/api/meals', meal), TypeError); await cut.refused();
+  const other = await switched(t); await other.b.tab(); await other.refused();
+});
+test('OWNER_LOGIN 改變後重啟：同一個登入名稱換了日誌就不重送；日誌沒變則照常重送', async t => {
+  const login = 'owner@example.com', names = async (f, base) => (await (await f.request(journalUrl, undefined, base)).json()).meals.map(m => m.name);
+  const start = async server => { const b = await browser(server, { base: tsRemote(login) }); return { b, api: await b.tab() }; };
+  const owner = await fixture(t), same = await fixture(t, { journal: owner.journal }), moved = await fixture(t, { journal: owner.journal, ownerLogin: 'new@example.com' });
+  let { b, api } = await start(owner); b.server = same; await api('/api/meals', meal); assert.deepEqual(await names(same), [meal.name]);
+  for (const [from, to] of [[owner, moved], [moved, owner]]) {
+    ({ b, api } = await start(from)); b.server = to; b.sent.length = 0;
+    await assert.rejects(api('/api/meals', meal), /身分已變更/); assert.equal(b.count('POST /api/meals'), 1);
+    assert.deepEqual(await names(moved, tsRemote(login)), []); assert.deepEqual(await names(owner), [meal.name]);
+  }
+  // 朋友變成尚未配對的擁有者：回到配對畫面
+  ({ b, api } = await start(moved)); b.server = await fixture(t, { ownerToken: OWNER });
+  await assert.rejects(api('/api/meals', meal), /尚未配對/); assert.equal(b.sent.at(-1), '配對畫面');
+});
+test('日誌識別值：擁有者的本機與遠端相同，朋友各不相同；不含登入名稱，未配對的狀態、匯出與管理頁都不帶', async t => {
+  const f = await fixture(t), read = async (path, base) => (await f.request(path, undefined, base)).json(), id = async base => (await read('/api/status', base)).journal;
+  const [local, remote, a, b] = [await id(), await id(tsRemote('owner@example.com')), await id(tsRemote('a@example.com')), await id(tsRemote('b@example.com'))];
+  assert.equal(remote, local); assert.equal(new Set([local, a, b]).size, 3); for (const value of [local, a, b]) assert.match(value, /^[\w-]{20,}$/);
+  for (const path of ['/api/export', '/api/admin/journals', '/api/admin/journals/owner', journalUrl]) assert.ok(!JSON.stringify(await read(path)).includes(local), path);
+  const locked = await fixture(t, { ownerToken: OWNER }); assert.equal('journal' in await (await locked.request('/api/status')).json(), false);
+});
+test('從快照還原的日誌是同一本：識別值不變', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'journal-id-')), open = []; t.after(() => { open.forEach(j => j.close()); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  const id = async file => { const journal = createJournal(file); open.push(journal); return (await (await (await fixture(t, { journal })).request('/api/status')).json()).journal; };
+  const live = await id(path.join(dir, 'meals.sqlite')); await createSnapshots({ dataDirectory: dir, log() {} }).run();
+  assert.equal(await id(path.join(dir, 'backups/meals.sqlite')), live); assert.notEqual(await id(path.join(dir, 'other.sqlite')), live);
+});
 test('OWNER_TOKEN 關閉（預設）：本機不需配對，/api/pair 404，狀態不帶 pairing', async t => {
   const f = await fixture(t);
   assert.equal((await f.request('/api/pair', { token: OWNER })).status, 404);
@@ -1761,4 +2042,8 @@ test('改拍營養標示的工作記著條碼：重新整理後從工作紀錄�
   assert.equal((await (await f.request('/api/jobs/' + withCode.id)).json()).barcode, BARCODE);
   assert.equal((await (await f.request('/api/jobs/' + plain.id)).json()).barcode, '');
   assert.ok((await (await f.request('/api/jobs')).json()).jobs.some(j => j.id === withCode.id && j.barcode === BARCODE));
+});
+test('餐點含空的項目：回報 400，不是連線失敗', async t => {
+  const f = await fixture(t); const response = await f.request('/api/meals', { name: '測試', day: '2026-10-02', time: '12:00', photo: '', items: [null] });
+  assert.equal(response.status, 400); assert.match((await response.json()).error, /食物需要名稱/);
 });

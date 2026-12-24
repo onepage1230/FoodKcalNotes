@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readSSE } from './sse.js';
 import { safeUrl, validateFood, validPhoto } from './journal.js';
 import { NUTRIENTS, NUTRIENT_KEYS } from '../client/nutrients.js';
+import { isUnresolved } from '../client/unresolved.js';
 
 export async function collectResponse(body) {
   let output = ''; let response = null;
@@ -51,10 +52,10 @@ export const sourcedNutrients = parsed => ({ ...cleanNutrients(key => parsed?.[k
 // 補估呼叫的結構化輸出：只有五項營養素，沒有熱量欄位。
 export const NUTRIENT_FILL_SCHEMA = { name: 'nutrient_fill', schema: object({ items: { type: 'array', items: object({ id: str,
   ...Object.fromEntries(NUTRIENT_KEYS.map(k => [k, nullable('number')])) }) } }) };
-// 熱量已有來源（標示、食物庫、網路）但營養素缺值的項目，整餐合併一次補估；只補 null 欄位並列入 estimated，熱量絕不改動。
+// 熱量已有來源（標示、食物庫、網路）但營養素缺值的項目（待填的不算），整餐合併一次補估；只補 null 欄位並列入 estimated，熱量絕不改動。
 // 失敗不讓整餐失敗（營養素保留 null、加警告）；使用者中止照常拋出。
 export async function backfillNutrients({ items, infer, emit, signal, warnings }) {
-  const need = items.filter(i => (i.source !== 'llm' || i.matched) && NUTRIENT_KEYS.some(k => i[k] === null || i[k] === undefined));
+  const need = items.filter(i => !isUnresolved(i) && (i.source !== 'llm' || i.matched) && NUTRIENT_KEYS.some(k => i[k] === null || i[k] === undefined));
   if (!need.length) return;
   emit({ type: 'step', label: '補估營養素', message: `${need.length} 項已有熱量來源但缺營養素，合併估計…` });
   try {
@@ -88,6 +89,16 @@ export function mealTimeContext(at) {
   const h = at.getHours(); const pad = n => String(n).padStart(2, '0');
   const period = h >= 5 && h < 10 ? '早餐' : h >= 10 && h < 14 ? '午餐' : h >= 14 && h < 17 ? '下午點心' : h >= 17 && h < 21 ? '晚餐' : '宵夜';
   return `用餐時間：週${'日一二三四五六'[at.getDay()]} ${pad(h)}:${pad(at.getMinutes())}（${period}時段）`;
+}
+
+// 額度與限流錯誤：再呼叫一次也一樣，搜尋那次遇到就不降級為估算（401 授權失效同樣處理）。
+const quotaError = error => [401, 402, 429].includes(error?.status) || /usage_limit|usage_unavailable|rate_limit|quota|credit balance/i.test(error?.message || '');
+// 整體服務錯誤（授權、額度、伺服器、連線）：其他項目也會遇到，整餐中止並直接回報（ADR 0002）。
+// 其餘只影響這一項（沒有可用估計、回覆格式或數值錯誤、拒絕、逾時、回覆中斷、這一項的要求不被接受），標為待填。
+export function serviceWide(error) {
+  if (error?.timeout) return false;
+  if (error?.network || error?.modelGone || quotaError(error)) return true; // network：在發出要求的地方標記；解析回覆時的 TypeError 不算
+  return [403, 404].includes(error?.status) || error?.status >= 500 || /insufficient|overloaded|server_error|重新授權/i.test(error?.message || '');
 }
 
 export async function analyzeMeal({ text, photo, fallback = 'web', at, journal, infer, emit, signal }) {
@@ -126,8 +137,25 @@ export async function analyzeMeal({ text, photo, fallback = 'web', at, journal, 
   const warnings = [];
   // 未收錄的項目最多 3 項同時查詢，結果放回原本的位置。
   const queue = missing.map(item => raw.indexOf(item));
-  const worker = async () => { while (queue.length) { const k = queue.shift(); items[k] = await lookupItem({ item: raw[k], fallback, journal, infer, emit, signal, warnings }); } };
+  // 單項查不到只把那一項標為待填；整體服務錯誤或使用者中止就不再開始新的查詢，並以 cancel 中止進行中的。
+  // cancel 只屬於這次分析：不能中止使用者的 signal，否則真正的錯誤會被當成「分析已停止」。
+  const cancel = new AbortController(), linked = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;
+  const failures = []; let fatal = null;
+  const worker = async () => { while (queue.length && !linked.aborted) { const k = queue.shift(); const { name } = raw[k], notes = []; // notes：這一項的警告，成功才採用（失敗時「改用 LLM 估算」不成立）
+    try { items[k] = await lookupItem({ item: raw[k], fallback, journal, infer: body => infer(body, linked), emit, signal: linked, warnings: notes }); warnings.push(...notes); }
+    catch (error) {
+      if (linked.aborted) return;
+      if (serviceWide(error)) { fatal = error; cancel.abort(); return; }
+      failures.push(error); warnings.push(`「${name}」${error.timeout ? '查詢逾時' : '查不到可用的熱量'}，已標為待填，請補上數字或重新查詢。`);
+      emit({ type: 'step', label: '標為待填', message: `「${name}」沒有查到熱量，其他項目照常記錄。` });
+      items[k] = { ...raw[k], kcalPer100g: null, unresolved: true, ...estimatedNutrients(null), source: 'manual', sourceUrl: '', sourceTitle: '', notes: '',
+        matched: false, cache: false, foodId: '', similar: journal.candidates([name, ...raw[k].aliases]) };
+    } } };
+  // worker 不會 reject：等進行中的呼叫都結束才回報，呼叫端才不會提早釋放並行名額。
   await Promise.all(Array.from({ length: Math.min(3, queue.length) }, worker));
+  check(); if (fatal) throw fatal;
+  if (items.every(isUnresolved)) throw items.length === 1 || failures.every(e => e.timeout) ? failures[0]
+    : new Error(`「${items.map(i => i.name).join('、')}」都查不到熱量，請補充描述、提供營養標示或手動新增。`);
   await backfillNutrients({ items, infer, emit, signal, warnings });
   return { name: typeof recognized.name === 'string' ? recognized.name.slice(0, 120) : raw.map(i => i.name).join('、'),
     note: typeof recognized.note === 'string' ? recognized.note.slice(0, 1000) : '', items, warnings };
@@ -183,7 +211,7 @@ export async function lookupItem({ item, fallback = 'web', journal, infer, emit,
       } else warnings.push(`「${item.name}」沒有可核對的網路資料，改用 LLM 估算。`);
     } catch (error) {
       check();
-      if (error.status === 401 || error.status === 429 || /usage_limit|usage_unavailable/.test(error.message)) throw error;
+      if (quotaError(error)) throw error;
       warnings.push(error.timeout ? `「${item.name}」搜尋逾時，改用 LLM 估算。` : `「${item.name}」搜尋未完成（可能是模型不支援搜尋），改用 LLM 估算。`);
     }
   }
@@ -195,7 +223,7 @@ export async function lookupItem({ item, fallback = 'web', journal, infer, emit,
       input: [{ role: 'user', content: JSON.stringify({ food: item.name, aliases: item.aliases, context: item.portionNote }) }], schema: ESTIMATE_SCHEMA });
     check(); nutrition = parseJSON(estimate.text);
     if (askCompare && (same = sameAs(nutrition))) return hit(same);
-    if (typeof nutrition.kcalPer100g !== 'number') throw new Error(`無法估計「${item.name}」，請提供營養標示或手動新增。`);
+    if (typeof nutrition?.kcalPer100g !== 'number') throw new Error(`無法估計「${item.name}」，請提供營養標示或手動新增。`);
     nutrients = estimatedNutrients(nutrition);
     validateFood({ name: item.name, ...nutrition, ...nutrients });
   }

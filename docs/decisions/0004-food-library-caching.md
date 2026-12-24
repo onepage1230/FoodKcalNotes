@@ -54,6 +54,7 @@
 | 本機庫命中 | 直接命中，或模型判斷「同一種」 | 不重寫 | `localItem()`、`lookupItem()` 設 `matched: true` |
 | 任何來源 | 使用者改了名稱或每 100g 熱量 | 不寫入 | `client/App.jsx` 編輯時改為 `source: 'manual'`、`cache: false` |
 | 任何來源 | 只改克數 | 照原規則 | 不動 `cache` |
+| 待填 | 查不到熱量（[0005](0005-tiered-ai-calls.md)） | 不寫入，也不加別名、不補營養素 | `validateItems()` 強制 `source: 'manual'`、`matched: false`、`cache: false`、`foodId: ''` |
 | 手動新增 | 使用者自己填的熱量 | 不寫入 | `addManual()`：`source: 'manual'` |
 | 任何自動來源 | 同名（正規化後）已在庫裡 | 不覆蓋 | `putFood(item, false)` |
 | 判斷為同一種 | 模型 `sameAs` 命中，或使用者按「其實是同一種」 | 只加別名 | `saveMeal()` 呼叫 `addAliases()` |

@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import Anthropic from '@anthropic-ai/sdk';
 import { claudeInfer, validateClaudeKey, listClaudeModels, defaultClaudeModel } from '../server/claude.js';
 import { modelInfo } from './helpers/claude-models.js';
-import { analyzeMeal, lookupItem, RECOGNITION_SCHEMA, ESTIMATE_SCHEMA } from '../server/food-analysis.js';
+import { analyzeMeal, lookupItem, serviceWide, RECOGNITION_SCHEMA, ESTIMATE_SCHEMA } from '../server/food-analysis.js';
 import { fallbackWorthy } from '../server/food-routes.js';
 import { createJournal } from '../server/journal.js';
 
@@ -170,4 +172,12 @@ test('Claude：辨識與估算帶 output_config.format（json_schema）與 effor
   assert.deepEqual(estimate.output_config, { effort: 'medium', format: { type: 'json_schema', schema: ESTIMATE_SCHEMA.schema } });
   for (const p of fake.calls) assert.equal('schema' in p.params, false);
   db.close();
+});
+test('Claude：回應內容讀到一半斷線是整體的連線錯誤；JSON 格式錯誤只影響那一項', async t => {
+  let cut; const text = JSON.stringify({ id: 'm', type: 'message', content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn' });
+  const server = createServer((req, res) => { req.resume(); res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': text.length });
+    if (cut) { res.write(text.slice(0, 9)); setTimeout(() => res.socket.destroy(), 20); } else res.end('x'.repeat(text.length)); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const infer = claudeInfer(new Anthropic({ apiKey: 'fake', maxRetries: 0, baseURL: `http://127.0.0.1:${server.address().port}` }), 'claude-haiku-5-5');
+  for (cut of [true, false]) await assert.rejects(infer({ instructions: 'x', input: [{ role: 'user', content: 'y' }] }), error => serviceWide(error) === cut, `cut=${cut}`);
 });

@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { NUTRIENTS, NUTRIENT_KEYS, nutrientTotals } from '../client/nutrients.js';
 import { NUTRIENT_GOALS } from '../client/nutrient-goals.js';
 import { WEIGHT_MIN, WEIGHT_MAX } from '../client/weight.js';
+import { isUnresolved, unresolvedCount } from '../client/unresolved.js';
 
 export const normalize = value => String(value).normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
+// 待填項目的 kcalPer100g 是 null，算出來是 0：總計只含已知項目，顯示時要另外標「至少」。
 export const kcal = item => Math.round(item.grams * item.kcalPer100g / 100);
 // 互斥詞：兩邊名稱分別出現同一組的左右兩側，就一定不是同一種食物（模型也不能推翻）。
 const EXCLUSIVE = [
@@ -84,14 +86,17 @@ function validNutrients(input) {
 export function validateItems(items) {
   if (!Array.isArray(items) || !items.length || items.length > 30) throw bad('每餐需要 1～30 項食物。');
   return items.map(item => {
-    const { barcodeFilled: _filled, ...food } = validateFood(item); // barcodeFilled 只屬於食物庫的食物
+    const unresolved = isUnresolved(item); // 已有熱量的項目不留標記
+    const { barcodeFilled: _filled, ...food } = validateFood(unresolved ? { ...item, kcalPer100g: 0 } : item); // barcodeFilled 只屬於食物庫的食物
     if (typeof item.grams !== 'number' || !Number.isFinite(item.grams) || item.grams <= 0 || item.grams > 5000)
       throw bad('食物重量需要介於 0～5000g 之間。');
     return { ...food, id: text(item.id, 100) || randomUUID(), grams: item.grams,
       foodId: text(item.foodId, 100), matched: !!item.matched, confidence: text(item.confidence, 30),
       portionNote: text(item.portionNote, 500), cache: !!item.cache, recognizedName: text(item.recognizedName, 100),
       // nutrientsEdited：使用者手動改過營養素；只存在餐點項目，不寫入食物庫，也不參與補值。
-      nutrientsEdited: !!item.nutrientsEdited };
+      nutrientsEdited: !!item.nutrientsEdited,
+      // 待填：熱量未知，也不帶任何會寫入食物庫、加別名或補營養素的欄位。
+      ...(unresolved && { kcalPer100g: null, unresolved: true, source: 'manual', sourceUrl: '', sourceTitle: '', foodId: '', matched: false, cache: false, recognizedName: '' }) };
   });
 }
 // today：伺服器本地今天（路由以注入的 now 傳入）。開始日由前端的「今天」決定，裝置時區比伺服器快時可能晚一兩天：
@@ -189,6 +194,8 @@ export function createJournal(filename, { foods: shared = null, photoLimit = 0 }
   trimPhotos(); // 開啟時先整理（上限生效前存的照片）
   const getMeta = key => db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value ?? '';
   const setMeta = (key, value) => db.prepare('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, String(value));
+  // 日誌識別值：第一次開啟時產生的隨機值，之後不變、也跟著快照還原；前端用它確認換 session 後還是同一本日誌。已存在就不寫，另一個程序（維護腳本）同時開啟也不會換掉。
+  db.prepare("INSERT OR IGNORE INTO meta VALUES('journalId',?)").run(randomUUID());
   // 營養目標上線日期（伺服器本地日期）：第一次開啟時寫入，已存在不覆蓋；之前的日子不套用目標與提示。各日誌（含朋友）各自記錄。
   if (!getMeta('nutrientGoalsSince')) { const now = new Date(); setMeta('nutrientGoalsSince', new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10)); }
   function foods(query = '') {
@@ -366,18 +373,19 @@ export function createJournal(filename, { foods: shared = null, photoLimit = 0 }
     if (!validDate(day)) throw bad('日期格式不正確。');
     return Array.from({ length: 7 }, (_, index) => {
       const d = new Date(day + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - d.getUTCDay() + index);
-      const key = d.toISOString().slice(0, 10); const list = meals(key);
-      return { day: key, kcal: list.reduce((sum, m) => sum + m.kcal, 0), count: list.length };
+      const key = d.toISOString().slice(0, 10); const list = meals(key), items = list.flatMap(m => m.items);
+      return { day: key, kcal: list.reduce((sum, m) => sum + m.kcal, 0), count: list.length, items: items.length, unresolved: unresolvedCount(items) };
     });
   }
   // 連勝：從今天（今天還沒記錄則從昨天）往回數，連續「有記錄且總熱量不超過目前目標」的天數。
+  // 有待填項目、已知熱量又沒超標的日子還不能確定，不計入也不中斷；已知熱量就超標則中斷。
   function streak(today) {
     const goal = preferences().goal, prev = d => new Date(Date.parse(d) - 864e5).toISOString().slice(0, 10);
-    let n = 0, expect = today, day = null, total = 0;
-    const ok = () => (day === expect || (expect === today && day === prev(today))) && total <= goal && (expect = prev(day), ++n);
+    let n = 0, expect = today, day = null, total = 0, unresolved = 0;
+    const ok = () => (day === expect || (expect === today && day === prev(today))) && total <= goal && (expect = prev(day), n += unresolved ? 0 : 1, true);
     for (const r of db.prepare('SELECT day, items FROM meals WHERE day <= ? ORDER BY day DESC').iterate(today)) {
-      if (r.day !== day) { if (day && !ok()) return n; day = r.day; total = 0; }
-      total += JSON.parse(r.items).reduce((t, i) => t + kcal(i), 0);
+      if (r.day !== day) { if (day && !ok()) return n; day = r.day; total = 0; unresolved = 0; }
+      const items = JSON.parse(r.items); total += items.reduce((t, i) => t + kcal(i), 0); unresolved += unresolvedCount(items);
     }
     if (day) ok();
     return n;
@@ -385,8 +393,9 @@ export function createJournal(filename, { foods: shared = null, photoLimit = 0 }
   // 管理員檢視用：日誌擁有者等中繼資料、統計與跨日期的最近餐點（不含照片）。
   function stats() {
     const m = db.prepare('SELECT COUNT(*) AS count, MIN(day) AS first, MAX(day) AS last, MAX(created_at) AS updated FROM meals').get();
-    const kcalTotal = db.prepare('SELECT items FROM meals').all().reduce((sum, r) => sum + JSON.parse(r.items).reduce((t, i) => t + kcal(i), 0), 0);
-    return { meals: m.count, firstDay: m.first || '', lastDay: m.last || '', updatedAt: m.updated || '', kcalTotal,
+    const items = db.prepare('SELECT items FROM meals').all().flatMap(r => JSON.parse(r.items));
+    return { meals: m.count, firstDay: m.first || '', lastDay: m.last || '', updatedAt: m.updated || '',
+      kcalTotal: items.reduce((sum, i) => sum + kcal(i), 0), items: items.length, unresolved: unresolvedCount(items),
       foods: library.foods().length, goal: preferences().goal };
   }
   function recentMeals(limit = 100) {

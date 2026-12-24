@@ -1,5 +1,6 @@
 import { analyzeMeal, lookupItem, backfillNutrients, parseJSON } from './food-analysis.js';
 import { NUTRIENT_KEYS } from '../client/nutrients.js';
+import { settled } from '../client/item-request.js';
 import { validPhoto, validDate, validTime } from './journal.js';
 import { repeatCandidates, localDay, localTime, shiftDay, RANGE_DAYS } from './repeat-candidates.js';
 
@@ -51,15 +52,16 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
     const controller = new AbortController(); if (usesChatgpt(req)) running.add(controller);
     res?.on('close', () => controller.abort());
     let served = null; // 有任何一次由備援服務處理就記備援服務
-    const infer = async body => {
-      let last = null;
+    // cancel（可省略）：呼叫端自己的中止訊號（整餐分析遇到整體錯誤時），與使用者停止一樣不重試、不換服務。
+    const infer = async (body, cancel) => {
+      const stop = cancel ? AbortSignal.any([controller.signal, cancel]) : controller.signal; let last = null;
       for (const p of list) {
         try {
-          const result = await retryOnTimeout(signal => p.call(body, signal), controller.signal);
+          const result = await retryOnTimeout(signal => p.call(body, signal), stop);
           if (!served || served.id === primary) served = p;
           return result;
         } catch (error) {
-          if (controller.signal.aborted || !fallbackWorthy(error)) throw error;
+          if (stop.aborted || !fallbackWorthy(error)) throw error;
           last = error;
         }
       }
@@ -191,6 +193,7 @@ export function attachFoodRoutes(app, { barcodeLookup, requireProvider, provider
       // 查詢期間餐點可能被編輯過：以最新內容為準，只取代這一項。
       const meal = journal.meal(mealId); const current = meal?.items.find(i => i.id === itemId);
       if (!current) throw new Error('品項已被刪除。');
+      if (settled(old, current)) throw new Error(`「${current.name}」在查詢期間已修改，保留你的內容。`);
       const item = { ...current, ...Object.fromEntries(RELOOKUP_FIELDS.filter(k => k in result).map(k => [k, result[k]])),
         id: current.id, grams: current.grams, portionNote: current.portionNote, nutrientsEdited: false, // 新名稱的資料不是使用者手改的
          cache: result.source === 'llm' ? false : result.cache };
