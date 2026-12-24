@@ -9,6 +9,7 @@ import { readSSE } from '../server/sse.js';
 import { createJournal } from '../server/journal.js';
 import { createBarcodeLookup, CACHE_MAX } from '../server/barcode.js';
 import { withBarcode } from '../client/barcode-view.js';
+import { createApi } from '../client/api.js';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -1355,6 +1356,75 @@ test('OWNER_TOKEN：重啟後以同一個 token 建立的 app 接受舊 cookie�
   const unpair = await restarted.request('/api/unpair', {}, { ...h, 'X-CSRF-Token': status.csrf });
   assert.equal(unpair.status, 200); assert.match(setCookie(unpair), /^owner_token=;.*Expires=Thu, 01 Jan 1970/);
   assert.equal((await restarted.request('/api/status', undefined, h)).status, 401); // 這個 session 也一併刪除
+});
+// 長時間開著的分頁：clock(小時) 把伺服器時間移到測試開始後的第幾小時。
+function hours(t) { const start = Date.now(); t.mock.timers.enable({ apis: ['Date'], now: start }); return h => t.mock.timers.setTime(start + h * 3600_000); }
+// 模擬一個瀏覽器：分頁共用 cookie，各自記住 CSRF；sent 記錄送出的要求。
+async function browser(f, { base = {}, jar = new Map() } = {}) {
+  const sent = [];
+  const fetcher = async (url, { method = 'GET', headers = {}, body } = {}) => {
+    sent.push(`${method} ${url}`);
+    const res = await f.request(url, body && JSON.parse(body), { method, ...base, ...headers, cookie: [...jar].map(c => c.join('=')).join('; ') });
+    for (const c of res.headers.getSetCookie()) { const [, name, value] = /^([^=]+)=([^;]*)/.exec(c); jar.set(name, value); }
+    return res;
+  };
+  const tab = async () => { const csrf = { current: '' }; const api = createApi({ csrf, onPairing: () => sent.push('配對畫面'), fetcher }); await fetcher('/'); csrf.current = (await api('/api/status')).csrf; return api; };
+  return { jar, sent, base, tab, count: x => sent.filter(s => s === x).length };
+}
+
+test('session 持續使用就延長：第 23 小時用過，第 24.1 小時仍有效，cookie 也一起延長；閒置超過 24 小時才失效', async t => {
+  const clock = hours(t); const f = await fixture(t);
+  const friend = { ...tsRemote('friend@example.com') }; friend.cookie = setCookie(await f.request('/', undefined, { ...friend, cookie: '' })).split(';')[0];
+  assert.equal(setCookie(await f.request('/api/status')), ''); // 剛取得的 session 不必每次重送 cookie
+  clock(23);
+  const used = await f.request('/api/status'); assert.equal(used.status, 200);
+  const cookie = setCookie(used); assert.ok(cookie.startsWith(f.cookie + ';')); // 同一個 session，只延長期限
+  assert.match(cookie, /Max-Age=86400;/); assert.match(cookie, /Path=\//); assert.match(cookie, /HttpOnly/); assert.match(cookie, /SameSite=Lax/); assert.doesNotMatch(cookie, /Secure/);
+  assert.match(setCookie(await f.request('/api/status', undefined, friend)), /Secure/);
+  assert.equal(setCookie(await f.request('/api/status')), '');
+  clock(24.1); assert.equal((await f.request('/api/meals', meal)).status, 200);
+  clock(24.1 + 24.1);
+  const expired = await f.request('/api/status'); assert.equal(expired.status, 401); assert.equal((await expired.json()).renewSession, true);
+});
+test('重新開啟首頁也會延長 session', async t => {
+  const clock = hours(t); const f = await fixture(t);
+  clock(23); const cookie = setCookie(await f.request('/'));
+  clock(24.1); assert.equal((await f.request('/api/status')).status, 200); assert.ok(cookie.startsWith(f.cookie + ';'));
+});
+test('放了超過 24 小時的分頁：送出餐點時自動換新 session 並重送，只記錄一次', async t => {
+  const clock = hours(t); const f = await fixture(t); const b = await browser(f); const api = await b.tab();
+  clock(25); b.sent.length = 0;
+  assert.equal((await api('/api/meals', meal)).name, meal.name);
+  assert.deepEqual(b.sent, ['POST /api/meals', 'GET /', 'GET /api/status', 'POST /api/meals']);
+  assert.equal(f.journal.meals(day).length, 1);
+});
+test('兩個分頁：一個分頁換了 session，另一個分頁的舊 CSRF 也能更新並重送', async t => {
+  const clock = hours(t); const f = await fixture(t); const b = await browser(f); const first = await b.tab(), second = await b.tab();
+  clock(25); await first('/api/meals', meal);
+  await second('/api/meals', { ...meal, name: '第二個分頁' });
+  assert.deepEqual(f.journal.meals(day).map(m => m.name).sort(), ['第二個分頁', meal.name].sort());
+});
+test('AI 服務未登入的 401 不換 session', async t => {
+  const f = await fixture(t); f.account.access_token = ''; const b = await browser(f); const api = await b.tab(); b.sent.length = 0;
+  await assert.rejects(api('/api/analyze', { model: '', text: '飯' }), { status: 401 });
+  await assert.rejects(api('/api/models'), { status: 401 });
+  assert.deepEqual(b.sent, ['POST /api/analyze', 'GET /api/models']);
+});
+test('OWNER_TOKEN：配對失效的分頁不論 session 是否過期都回到配對畫面，餐點不寫入', async t => {
+  const clock = hours(t); const f = await fixture(t, { ownerToken: OWNER });
+  for (const [at, call] of [[0, api => api('/api/meals', meal)], [25, api => api('/api/meals', meal)], [50, api => api('/api/status')]]) {
+    const b = await browser(f, { jar: new Map([['owner_token', OWNER]]) }); const api = await b.tab();
+    clock(at); b.jar.delete('owner_token'); b.sent.length = 0;
+    await assert.rejects(call(api), /尚未配對/); assert.equal(b.sent.at(-1), '配對畫面'); assert.equal(b.count('GET /'), at === 50 ? 1 : 0);
+  }
+  assert.equal(f.journal.meals(day).length, 0);
+});
+test('換了 Tailscale 身分的分頁：不把原身分的餐點重送到另一本日誌', async t => {
+  const f = await fixture(t); const b = await browser(f, { base: tsRemote('owner@example.com') }); const api = await b.tab();
+  Object.assign(b.base, tsRemote('friend@example.com'));
+  for (let i = 0; i < 2; i++) await assert.rejects(api('/api/meals', meal), /身分已變更/); // 第二次已有新身分的 session，仍不能寫入
+  assert.equal(f.journal.meals(day).length, 0);
+  assert.deepEqual((await (await f.request(`/api/journal?day=${day}`, undefined, tsRemote('friend@example.com'))).json()).meals, []);
 });
 test('OWNER_TOKEN 關閉（預設）：本機不需配對，/api/pair 404，狀態不帶 pairing', async t => {
   const f = await fixture(t);
