@@ -9,6 +9,11 @@ services:
     network_mode: host
     user: "1000:1000"
     restart: unless-stopped
+    logging:
+      driver: json-file   # 明確指定：群暉預設的 db 可能無法用 docker-compose logs 查看；json-file 預設不限大小，所以設上限，最多約 30 MB（ADR 0016）
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       TZ: ${TZ:-Asia/Taipei}   # 餐點日期、時間與用餐時段都用伺服器本地時間，容器預設是 UTC
       PORT: "3000"
