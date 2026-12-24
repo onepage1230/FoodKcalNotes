@@ -10,65 +10,81 @@ import { createJournal } from '../server/journal.js';
 import { createSnapshots } from '../server/snapshot.js';
 
 const blocks = file => [...fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8').replaceAll('\r\n', '\n').split(/^#### .*(?:從快照還原|Restore from a snapshot)$/m)[1].split(/^## /m)[0].matchAll(/^```sh\n([^]*?)^```$/gm)].map(m => m[1]);
-const [docker, local] = blocks('README.md'), FRIEND = 'friends/meals-0123456789abcdef.sqlite';
+const [docker, local] = blocks('README.md'), OWNER = 'meals.sqlite', ALL = [OWNER, 'friends/meals-0123456789abcdef.sqlite', 'friends/meals-fedcba9876543210.sqlite'];
 const shells = ['/bin/sh', '/bin/bash', '/bin/zsh'].filter(s => fs.existsSync(s));
 const save = (journal, name) => journal.saveMeal({ day: '2026-01-01', time: '12:00', name, photo: '', items: [{ name: '白飯', grams: 100, kcalPer100g: 183 }] });
 const names = file => { const db = new DatabaseSync(file); try { return db.prepare('SELECT name FROM meals').all().map(r => r.name); } finally { db.close(); } };
 
-// 「目前的日誌」有尚未併回的 -wal（服務沒有正常結束），且比快照多一餐。
+// 三本日誌都有尚未併回的 -wal（服務沒有正常結束），且比快照多一餐；快照是三天前的，服務一啟動就會重拍。
 async function setup(t) {
-  const root = fs.mkdtempSync(path.join(tmpdir(), 'restore test-')), source = path.join(root, 'source'), bin = path.join(root, 'bin'), log = path.join(root, 'log'); let count = 0;
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  for (const dir of [source, bin]) fs.mkdirSync(dir);
-  const journal = createJournal(path.join(source, 'meals.sqlite')); save(journal, '快照內');
-  await createSnapshots({ dataDirectory: source, log() {} }).run(); save(journal, '快照後');
-  fs.cpSync(source, path.join(root, 'live'), { recursive: true }); journal.close();
-  const stub = (name, body) => fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body, { mode: 0o755 });
+  const root = fs.mkdtempSync(path.join(tmpdir(), 'restore test-')), source = path.join(root, 'source'), bin = path.join(root, 'bin'), log = path.join(root, 'log'), open = []; let count = 0;
+  t.after(() => { open.forEach(j => j.close()); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }); });
+  for (const dir of [bin, path.join(source, 'friends')]) fs.mkdirSync(dir, { recursive: true });
+  for (const name of ALL) { open.push(createJournal(path.join(source, name), open[0] && { foods: open[0] })); save(open.at(-1), '快照內'); }
+  await createSnapshots({ dataDirectory: source, log() {} }).run(); for (const journal of open) save(journal, '快照後');
+  const old = Date.now() / 1000 - 3 * 86400; for (const name of ALL) fs.utimesSync(path.join(source, 'backups', name), old, old);
+  const copy = (from, to) => fs.cpSync(from, to, { recursive: true, preserveTimestamps: true }); copy(source, path.join(root, 'live'));
   const calls = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [];
-  return { calls, live: () => { const dir = path.join(root, `case ${count++}`); fs.cpSync(path.join(root, 'live'), dir, { recursive: true }); return dir; },
-    run(shell, block, dir, { fail, file = 'meals.sqlite' } = {}) {
+  // files：要還原的日誌。fail：失敗的指令，on 限定只在處理某一本時失敗。serve：啟動服務時真的執行一次快照檢查。greedy：sudo 詢問密碼時讀掉後面貼上的內容。
+  return { calls, live: () => { const dir = path.join(root, `case ${count++}`); copy(path.join(root, 'live'), dir); return dir; },
+    run(shell, block, dir, { files = [OWNER], fail, on = '', serve, greedy } = {}) {
       fs.rmSync(bin, { recursive: true }); fs.mkdirSync(bin); fs.rmSync(log, { force: true });
-      stub('sudo', 'exec "$@"'); stub('chown', ''); for (const name of ['docker-compose', 'npm']) stub(name, `echo "${name} $*" >> '${log}'`);
+      const stub = (name, body) => fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body, { mode: 0o755 });
+      const start = serve ? `case "$*" in stop) ;; *) exec '${process.execPath}' --input-type=module -e 'import { createSnapshots } from "${new URL('../server/snapshot.js', import.meta.url)}"; await createSnapshots({ dataDirectory: process.argv[1], log() {} }).run();' '${dir}';; esac` : '';
+      stub('sudo', `${greedy ? 'cat > /dev/null\n' : ''}exec "$@"`); stub('chown', ''); for (const name of ['docker-compose', 'npm']) stub(name, `echo "${name} $*" >> '${log}'\n${start}`);
+      if (fail) { const real = fs.existsSync(path.join(bin, fail)) ? '' : `PATH=/usr/bin:/bin exec ${fail} "$@"`; // cp：寫到一半磁碟滿了
+        stub(fail, `case "$*" in *'${on}'*) ${fail === 'cp' ? 'head -c 100 "$1" > "$2"; ' : ''}exit 1;; esac\n${real}`); }
       // zsh -f：不讀 ~/.zshenv，否則它改過的 PATH 可能讓真的 npm、docker-compose 蓋過替身。
-      if (fail) stub(fail, fail === 'cp' ? 'head -c 100 "$1" > "$2"; exit 1' : 'exit 1'); // cp：寫到一半磁碟滿了
-      return spawnSync(shell, shell.endsWith('zsh') ? ['-f'] : [], { cwd: dir, input: block.replace(/^D=.*$/m, `D='${dir}'`).replace(/^F=.*$/m, `F=${file}`), env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
+      const paste = input => spawnSync(shell, shell.endsWith('zsh') ? ['-f'] : [], { cwd: dir, input, env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
+      const text = block.replace(/^D=.*$/m, `D='${dir}'`); if (!/^set -- /m.test(text)) return files.map(file => paste(text.replace(/^F=.*$/m, `F=${file}`))).find((r, i, all) => r.status || i === all.length - 1); // README 寫「每一本各執行一次」
+      return paste(text.replace(/^set -- .*$/m, `set -- ${files.join(' ')}`));
     } };
 }
-const read = dir => ['meals.sqlite', 'meals.sqlite-wal'].map(name => fs.readFileSync(path.join(dir, name)));
+const read = (dir, files = [OWNER]) => files.flatMap(name => [name, name + '-wal'].map(file => fs.readFileSync(path.join(dir, file))));
+const snapshots = dir => ALL.map(name => fs.readFileSync(path.join(dir, 'backups', name)));
 
-test('README 還原指令：中英一致；沒有 # 註解（互動式 zsh 會把它當成指令或參數）', () => {
+test('README 還原指令：中英一致；沒有 # 註解與 !（互動式 shell 會另外解讀），不會關掉使用者的終端機', () => {
   assert.deepEqual(blocks('README.en.md'), [docker, local]);
-  for (const block of [docker, local]) assert.doesNotMatch(block, /#/);
+  for (const block of [docker, local]) { assert.doesNotMatch(block, /[#!]/); assert.doesNotMatch(block.replace(/^\(.*\)(?: &&)?$/gm, ''), /\b(?:exit|return|set -\w|exec)\b/); }
 });
 
 for (const [label, block, started] of [['Docker', docker, 'docker-compose up -d'], ['本機', local, 'npm start']]) {
-  test(`README 還原指令（${label}）：還原成快照的內容並啟動；沒有快照時日誌不動、服務不停`, { skip: process.platform === 'win32' }, async t => {
+  const skip = process.platform === 'win32', starts = calls => calls.filter(c => c === started).length;
+  test(`README 還原指令（${label}）：還原成快照的內容並啟動；沒有快照時日誌不動、服務不停`, { skip }, async t => {
     const { live, run, calls } = await setup(t);
-    for (const shell of shells) {
-      const dir = live(), result = run(shell, block, dir); assert.equal(result.status, 0, result.stderr);
-      assert.deepEqual(fs.readdirSync(dir).sort(), ['backups', 'friends', 'meals.sqlite']); assert.deepEqual(names(path.join(dir, 'meals.sqlite')), ['快照內']); assert.equal(calls().at(-1), started);
-      const missing = live(), before = read(missing); fs.rmSync(path.join(missing, 'backups/meals.sqlite'));
-      assert.notEqual(run(shell, block, missing).status, 0); assert.deepEqual(read(missing), before); assert.deepEqual(calls(), []);
+    for (const shell of shells) for (const files of [[OWNER], ALL]) {
+      const dir = live(), result = run(shell, block, dir, { files }); assert.equal(result.status, 0, result.stderr);
+      for (const name of ALL) { const restored = files.includes(name); assert.equal(fs.existsSync(path.join(dir, name + '-wal')), !restored); if (restored) assert.deepEqual(names(path.join(dir, name)), ['快照內']); }
+      assert.equal(calls().at(-1), started); assert.equal(starts(calls()), 1); assert.deepEqual(fs.readdirSync(dir, { recursive: true }).filter(name => name.endsWith('.tmp')), []);
+      const missing = live(), before = read(missing, files); fs.rmSync(path.join(missing, 'backups', files.at(-1)));
+      assert.notEqual(run(shell, block, missing, { files }).status, 0); assert.deepEqual(read(missing, files), before); assert.deepEqual(calls(), []);
     }
   });
 
-  test(`README 還原指令（${label}）：任何一步失敗都不啟動服務，換檔前日誌不變，重跑就能完成`, { skip: process.platform === 'win32' }, async t => {
+  test(`README 還原指令（${label}）：還原三本三天前的快照，全部換檔後才啟動，服務重拍時不會蓋掉還沒還原的快照`, { skip }, async t => {
     const { live, run, calls } = await setup(t);
-    const steps = [...block.matchAll(/^(?:sudo )?([\w-]+) .*&&$/gm)].map(m => m[1]); assert.ok(steps.includes('cp') && steps.at(-1) === 'rm', steps.join());
-    for (const shell of shells) for (const fail of steps) {
-      const dir = live(), before = read(dir), snapshot = fs.readFileSync(path.join(dir, 'backups/meals.sqlite'));
-      assert.notEqual(run(shell, block, dir, { fail }).status, 0, fail); assert.ok(!calls().includes(started), fail);
-      if (fail !== 'rm') assert.deepEqual(read(dir), before, fail);
-      assert.deepEqual(fs.readFileSync(path.join(dir, 'backups/meals.sqlite')), snapshot);
-      assert.equal(run(shell, block, dir).status, 0, fail); assert.deepEqual(names(path.join(dir, 'meals.sqlite')), ['快照內'], fail);
+    for (const shell of shells) { const dir = live(); run(shell, block, dir, { files: ALL, serve: true });
+      for (const name of ALL) for (const file of [name, `backups/${name}`]) assert.deepEqual(names(path.join(dir, file)), ['快照內'], `${shell} ${file}`);
+      assert.equal(starts(calls()), 1); }
+  });
+
+  test(`README 還原指令（${label}）：任何一步失敗都不啟動服務，換檔前日誌不變，快照不動，重跑就能完成`, { skip }, async t => {
+    const { live, run, calls } = await setup(t);
+    const steps = [...new Set([...block.split('\n').filter(line => line.endsWith('&&')).join('\n').matchAll(/(?:^|; do |&& )(?:sudo )?([\w-]+) /gm)].map(m => m[1]))]; assert.ok(steps.includes('cp') && steps.at(-1) === 'rm', steps.join());
+    const cases = [...steps.map(fail => ({ files: [OWNER], fail })), ...['cp', 'mv', 'rm'].flatMap(fail => ALL.slice(1).map(on => ({ files: ALL, fail, on })))];
+    for (const shell of shells) for (const { files, fail, on } of cases) {
+      const dir = live(), before = read(dir, files), saved = snapshots(dir), at = `${shell} ${fail} ${on || ''}`;
+      assert.notEqual(run(shell, block, dir, { files, fail, on }).status, 0, at); assert.equal(starts(calls()), 0, at);
+      if (!['mv', 'rm'].includes(fail) || (fail === 'mv' && files.length === 1)) assert.deepEqual(read(dir, files), before, at);
+      assert.deepEqual(snapshots(dir), saved, at);
+      assert.equal(run(shell, block, dir, { files }).status, 0, at); for (const name of files) assert.deepEqual(names(path.join(dir, name)), ['快照內'], at);
     }
   });
 
-  test(`README 還原指令（${label}）：新機器沒有 friends 資料夾也能還原其他身分的日誌`, { skip: process.platform === 'win32' }, async t => {
-    const { live, run } = await setup(t); const dir = live();
-    for (const name of fs.readdirSync(dir)) if (name !== 'backups') fs.rmSync(path.join(dir, name), { recursive: true });
-    fs.mkdirSync(path.join(dir, 'backups/friends')); fs.renameSync(path.join(dir, 'backups/meals.sqlite'), path.join(dir, 'backups', FRIEND));
-    const result = run(shells[0], block, dir, { file: FRIEND }); assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(names(path.join(dir, FRIEND)), ['快照內']); assert.equal(fs.statSync(path.join(dir, 'friends')).mode & 0o777, 0o700);
+  test(`README 還原指令（${label}）：新機器只有 backups/ 也能一次還原全部日誌；sudo 讀掉後續貼上的內容不影響`, { skip }, async t => {
+    const { live, run, calls } = await setup(t);
+    for (const shell of shells) { const dir = live(); for (const name of fs.readdirSync(dir)) if (name !== 'backups') fs.rmSync(path.join(dir, name), { recursive: true });
+      const result = run(shell, block, dir, { files: ALL, greedy: true }); assert.equal(result.status, 0, result.stderr); assert.equal(starts(calls()), 1);
+      for (const name of ALL) assert.deepEqual(names(path.join(dir, name)), ['快照內']); assert.equal(fs.statSync(path.join(dir, 'friends')).mode & 0o777, 0o700); }
   });
 }
