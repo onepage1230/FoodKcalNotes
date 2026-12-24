@@ -1,6 +1,6 @@
 import express from 'express';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { createOAuth, markNetwork, createTransaction, random, RESOURCE, ISSUER } from './oauth.js';
+import { createOAuth, markNetwork, markBody, createTransaction, random, RESOURCE, ISSUER } from './oauth.js';
 import { attachFoodRoutes, fallbackWorthy } from './food-routes.js';
 import { createBarcodeLookup } from './barcode.js';
 import { collectResponse } from './food-analysis.js';
@@ -203,7 +203,7 @@ export function createApp({ store, origin, remoteOrigins = [], ownerLogin = '', 
         const text = schema && { format: { type: 'json_schema', name: schema.name, strict: true, schema: schema.schema } };
         const response = await api(account, '/responses', { method: 'POST', headers: { 'Content-Type': 'application/json' },
           signal, body: JSON.stringify({ ...body, ...(text && { text }), model, store: false, stream: true }) });
-        return collectResponse(response.body);
+        return collectResponse(markBody(response.body));
       } });
     }
     return { list, skipped, primary: config[0]?.id };
