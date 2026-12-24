@@ -29,7 +29,7 @@ const files = dir => fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true,
 // 只複製快照這一個檔案到空資料夾再打開，證明不需要 -wal。
 function openAlone(t, file) {
   const copy = path.join(temp(t), 'meals.sqlite'); fs.copyFileSync(file, copy);
-  const db = new DatabaseSync(copy, { readOnly: true });
+  const db = new DatabaseSync(copy);
   try { return { check: db.prepare('PRAGMA integrity_check').get().integrity_check, names: db.prepare('SELECT name FROM meals ORDER BY rowid').all().map(r => r.name) }; } finally { db.close(); }
 }
 
