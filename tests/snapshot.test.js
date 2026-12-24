@@ -15,14 +15,14 @@ import { createSnapshots } from '../server/snapshot.js';
 const DAY = 864e5, DATE = '2026-01-01', FRIEND = 'friends/meals-0123456789abcdef.sqlite';
 const PHOTO = 'data:image/jpeg;base64,' + 'A'.repeat(300_000);
 const save = (journal, name, photo = '') => journal.saveMeal({ day: DATE, time: '12:00', name, photo, items: [{ name: '白飯', grams: 100, kcalPer100g: 183 }] });
-const temp = t => { const dir = fs.mkdtempSync(path.join(tmpdir(), 'snapshot-test-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 })); return dir; };
+// t.after 依註冊順序執行，所以用同一個 hook 先關閉再刪除：Windows 不能刪除仍開著的檔案。
+const temp = (t, close = () => {}) => { const dir = fs.mkdtempSync(path.join(tmpdir(), 'snapshot-test-')); t.after(() => { close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }); return dir; };
 function setup(t, { friend = false } = {}) {
-  const dir = temp(t); const open = [];
+  const open = []; const dir = temp(t, () => open.forEach(j => j.close()));
   const journal = createJournal(path.join(dir, 'meals.sqlite')); open.push(journal);
   if (friend) { fs.mkdirSync(path.join(dir, 'friends')); open.push(createJournal(path.join(dir, FRIEND), { foods: journal, photoLimit: 100 })); }
   const clock = { time: Date.parse('2026-01-01T03:00:00Z') }; const logs = [], errors = [];
-  const make = options => createSnapshots({ dataDirectory: dir, now: () => clock.time, log: line => logs.push(line), error: line => errors.push(line), ...options });
-  t.after(() => open.forEach(j => j.close()));
+  const make = options => { const s = createSnapshots({ dataDirectory: dir, now: () => clock.time, log: line => logs.push(line), error: line => errors.push(line), ...options }); open.push({ close: s.stop }); return s; };
   return { dir, journal, friend: open[1], clock, logs, errors, make, backup: name => path.join(dir, 'backups', name) };
 }
 const files = dir => fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(e => e.isFile()).map(e => path.relative(dir, path.join(e.parentPath, e.name)).replaceAll('\\', '/')).sort() : [];
@@ -160,7 +160,7 @@ test('快照：拍到一半停止，保留上一份、不留暫存檔、不記�
 test('快照：start 後不必重啟，過了一天會再拍', async t => {
   const { journal, clock, make, backup, logs } = setup(t);
   const until = async n => { for (let i = 0; i < 500 && logs.length < n; i++) await sleep(10); assert.equal(logs.length, n); };
-  const snapshots = make({ interval: 10 }); t.after(() => snapshots.stop());
+  const snapshots = make({ interval: 10 });
   save(journal, '第一天'); snapshots.start(); await until(1);
   save(journal, '第二天'); clock.time += DAY; await until(2);
   assert.deepEqual(openAlone(t, backup('meals.sqlite')).names, ['第一天', '第二天']);
@@ -174,11 +174,11 @@ test('快照：定時器不會讓程序無法結束', t => {
 });
 
 test('伺服器啟動後自動產生快照，收到 SIGTERM 正常結束', async t => {
-  const dir = temp(t);
+  let server; const dir = temp(t, () => server?.kill('SIGKILL'));
   const probe = net.createServer().listen(0, '127.0.0.1'); await once(probe, 'listening'); const { port } = probe.address(); probe.close(); await once(probe, 'close');
   const env = { ...process.env, PORT: String(port), MEAL_JOURNAL_DATA_DIR: dir, REMOTE_ORIGINS: '', OWNER_LOGIN: '', OWNER_TOKEN: '0' };
-  const server = spawn(process.execPath, [fileURLToPath(new URL('../server/server.js', import.meta.url)), '--dev'], { env, stdio: 'pipe' });
-  t.after(() => server.kill('SIGKILL')); let output = ''; for (const s of [server.stdout, server.stderr]) s.on('data', d => output += d);
+  server = spawn(process.execPath, [fileURLToPath(new URL('../server/server.js', import.meta.url)), '--dev'], { env, stdio: 'pipe' });
+  let output = ''; for (const s of [server.stdout, server.stderr]) s.on('data', d => output += d);
   for (let i = 0; i < 1000 && server.exitCode === null && !/快照完成/.test(output); i++) await sleep(20);
   assert.match(output, /快照完成/); assert.deepEqual(files(path.join(dir, 'backups')), ['meals.sqlite']);
   server.kill('SIGTERM'); const [code] = await once(server, 'exit');
