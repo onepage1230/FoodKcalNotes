@@ -108,9 +108,9 @@ test('使用者中止：整餐中止，不會變成待填', async t => {
 });
 
 test('待填標記存檔、重開後仍在；熱量只加總已知項目，營養素算未知', t => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'unresolved-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, 'test.sqlite'); let db = createJournal(file);
-  const { id } = db.saveMeal(meal([known, pending()])); db.close(); db = createJournal(file); t.after(() => db.close());
+  const dir = mkdtempSync(path.join(tmpdir(), 'unresolved-')), file = path.join(dir, 'test.sqlite'); let db = createJournal(file);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); }); // 先關閉再刪除：Windows 不能刪除仍開著的檔案
+  const { id } = db.saveMeal(meal([known, pending()])); db.close(); db = createJournal(file);
   const saved = db.meal(id); assert.equal(saved.kcal, 260); assert.equal(saved.nutrients.protein.unknown, 2);
   assert.deepEqual(saved.items.map(i => [i.name, i.grams, i.kcalPer100g, !!i.unresolved]), [['測試飯', 200, 130, false], ['測試謎', 80, null, true]]);
   const again = db.saveMeal({ ...saved, name: '改名' }); assert.equal(again.items[1].unresolved, true); // 編輯別的欄位再存，標記不會不見
