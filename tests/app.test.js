@@ -335,6 +335,60 @@ test('自動保存失敗時工作記為 error 並保留結果', async t => {
   const job = await f.analyze({ model: 'gpt-5.6-terra', text: '飯' });
   assert.deepEqual([job.status, job.error, job.mealId, job.result.items[0].name], ['error', '每餐需要 1～30 項食物。', '', '測試飯']);
 });
+// 一餐多項、其中一項查不到（待填，ADR 0005）：names 是辨識結果，lookup(food) 回覆每項的估算。
+const mealReply = (names, lookup) => body => Array.isArray(body.input[0].content) ? JSON.stringify({ name: '合菜', items: names.map(name => ({ name, grams: 100 })) })
+  : JSON.stringify(lookup(JSON.parse(body.input[0].content).food));
+const guess = (kcalPer100g, notes = '估') => ({ kcalPer100g, sourceUrl: '', sourceTitle: '', notes });
+test('背景分析：一項查不到仍存成餐點並標為待填；重新查詢失敗不動它，成功就清除待填；再記一次保留待填', async t => {
+  const f = await fixture(t); const body = { model: 'gpt-5.6-terra', fallback: 'llm' };
+  f.calls.reply = mealReply(['甲菜', '乙菜', '丙菜'], food => guess(food === '乙菜' ? null : 100));
+  const job = await f.analyze({ ...body, text: '合菜' }); assert.equal(job.status, 'done');
+  const load = async id => (await f.request('/api/meals/' + id)).json(); const meal = await load(job.mealId);
+  assert.deepEqual(meal.items.map(i => [i.name, i.grams, i.kcalPer100g, !!i.unresolved]), [['甲菜', 100, 100, false], ['乙菜', 100, null, true], ['丙菜', 100, 100, false]]);
+  assert.equal(meal.kcal, 200); assert.ok(job.result.warnings.some(w => w.includes('乙菜'))); assert.deepEqual(f.journal.foods(), []);
+  const copy = await (await f.request(`/api/meals/${meal.id}/repeat`, {})).json(); assert.equal(copy.items[1].unresolved, true);
+  const relookup = () => f.analyze({ ...body, mealId: meal.id, itemId: meal.items[1].id, name: '乙菜' }, undefined, '/api/jobs/relookup');
+  const failed = await relookup(); assert.equal(failed.status, 'error'); assert.match(failed.error, /無法估計「乙菜」/);
+  assert.deepEqual((await load(meal.id)).items, meal.items);
+  f.calls.reply = () => JSON.stringify(guess(80)); assert.equal((await relookup()).status, 'done');
+  const after = await load(meal.id); assert.deepEqual([after.kcal, after.items[1].kcalPer100g, !!after.items[1].unresolved], [280, 80, false]);
+});
+test('單項 AI 估算：唯一的食物查不到就回報錯誤；拆成多項時查不到的那項標為待填', async t => {
+  const f = await fixture(t); const estimate = () => f.request('/api/estimate', { model: 'gpt-5.6-terra', fallback: 'llm', name: '套餐' });
+  f.calls.reply = mealReply(['甲菜'], () => guess(null));
+  const single = await estimate(); assert.notEqual(single.status, 200); assert.match((await single.json()).error, /無法估計「甲菜」/);
+  f.calls.reply = mealReply(['甲菜', '乙菜'], food => guess(food === '乙菜' ? null : 100));
+  const multi = await estimate(); assert.equal(multi.status, 200); assert.deepEqual((await multi.json()).items.map(i => !!i.unresolved), [false, true]);
+});
+// ChatGPT 端：辨識立即回覆；查「乙菜」回 429，其他項目等到被中止（或 200 毫秒後才回覆）。asked 記錄問過的食物。
+function stallingFetcher(names, asked, status = 429) {
+  return async (url, { body, signal }) => {
+    if (url.endsWith('/models')) return Response.json({ models: [{ slug: 'gpt-5.6-terra', display_name: 'Test model', visibility: 'list' }] });
+    const { input: [{ content }] } = JSON.parse(body); const food = Array.isArray(content) ? null : JSON.parse(content).food; if (food) asked.push(food);
+    const text = food ? JSON.stringify(guess(100)) : JSON.stringify({ name: '合菜', items: names.map(name => ({ name, grams: 100 })) });
+    if (food === '乙菜' && status) return Response.json({ error: { code: 'usage_limit_reached' } }, { status });
+    if (food) await new Promise((resolve, reject) => { const timer = setTimeout(resolve, 200); signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }); });
+    return new Response('data: ' + JSON.stringify({ type: 'response.completed', response: { output: [{ type: 'message', content: [{ type: 'output_text', text }] }] } }) + '\n\n');
+  };
+}
+const eightDishes = [...'甲乙丙丁戊己庚辛'].map(c => c + '菜');
+test('背景分析遇到額度錯誤：保留原訊息，之後不再呼叫；被中止的查詢不會改送下一個 AI 服務', async t => {
+  const asked = [], claude = claudeMock(); claude.error = Object.assign(new Error('Claude 額度用完（HTTP 429）'), { status: 429 });
+  const f = await fixture(t, { fetcher: stallingFetcher(eightDishes, asked), anthropicFactory: claude.factory });
+  assert.equal((await providers(f, { providers: [{ id: 'chatgpt', enabled: true }, { id: 'claude', enabled: true }], claudeApiKey: 'sk-ant-test' })).status, 200);
+  const job = await f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(job.status, 'error'); assert.match(job.error, /HTTP 429/); assert.equal(job.mealId, '');
+  assert.deepEqual(asked.sort(), ['丙菜', '乙菜', '甲菜']);
+  assert.equal(claude.calls.length, 1); assert.match(JSON.stringify(claude.calls[0].messages), /乙菜/);
+});
+test('分析途中使用者停止（登出）：工作顯示「分析已停止。」，不存餐點', async t => {
+  const asked = []; const f = await fixture(t, { fetcher: stallingFetcher(eightDishes, asked, 0) });
+  const running = f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
+  while (asked.length < 3) await new Promise(resolve => setTimeout(resolve, 5));
+  await f.request('/api/logout', {}); const job = await running;
+  assert.deepEqual([job.status, job.error, job.mealId, asked.length], ['error', '分析已停止。', '', 3]);
+});
 test('伺服器重啟時把執行中的工作標記為錯誤', t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'jobs-test-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const filename = path.join(dir, 'test.sqlite'); let db = createJournal(filename);
