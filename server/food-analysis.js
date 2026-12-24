@@ -140,8 +140,8 @@ export async function analyzeMeal({ text, photo, fallback = 'web', at, journal, 
   // cancel 只屬於這次分析：不能中止使用者的 signal，否則真正的錯誤會被當成「分析已停止」。
   const cancel = new AbortController(), linked = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;
   const failures = []; let fatal = null;
-  const worker = async () => { while (queue.length && !linked.aborted) { const k = queue.shift(); const { name } = raw[k];
-    try { items[k] = await lookupItem({ item: raw[k], fallback, journal, infer: body => infer(body, linked), emit, signal: linked, warnings }); }
+  const worker = async () => { while (queue.length && !linked.aborted) { const k = queue.shift(); const { name } = raw[k], notes = []; // notes：這一項的警告，成功才採用（失敗時「改用 LLM 估算」不成立）
+    try { items[k] = await lookupItem({ item: raw[k], fallback, journal, infer: body => infer(body, linked), emit, signal: linked, warnings: notes }); warnings.push(...notes); }
     catch (error) {
       if (linked.aborted) return;
       if (serviceWide(error)) { fatal = error; cancel.abort(); return; }
