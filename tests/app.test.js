@@ -392,6 +392,13 @@ test('連不上服務才算整體錯誤；回覆結構壞掉只影響那一項',
   const g = await fixture(t, { fetcher: async (url, options) => { if (options.body?.includes('\\"乙菜\\"')) throw new TypeError('fetch failed'); return stalling(url, options); } });
   const offline = await g.analyze(body); assert.deepEqual([offline.status, offline.error, offline.mealId, asked], ['error', '連線失敗，請檢查網路後重試。', '', ['甲菜', '丙菜']]);
 });
+test('回覆傳到一半斷線（讀取串流時的 TypeError）：與連不上相同，是整體錯誤', async t => {
+  const asked = [], stalling = stallingFetcher(eightDishes, asked, 0);
+  const f = await fixture(t, { fetcher: async (url, options) => options.body?.includes('\\"乙菜\\"')
+    ? new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"{"}\n\n')); }, pull(c) { c.error(new TypeError('terminated')); } })) : stalling(url, options) });
+  const job = await f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
+  assert.deepEqual([job.status, job.error, job.mealId, asked], ['error', '連線失敗，請檢查網路後重試。', '', ['甲菜', '丙菜']]);
+});
 test('更新 ChatGPT 憑證時連不上：同樣是整體錯誤', async t => {
   const f = await fixture(t, { oauth: createOAuth(async () => { throw new TypeError('fetch failed'); }), fetcher: async (url, options) => { const response = await stallingFetcher(['甲菜', '乙菜'], [], 0)(url, options); f.account.expiresAt = options.body ? 0 : Date.now() + 9e6; return response; } });
   f.account.expiresAt = Date.now() + 9e6; const job = await f.analyze({ model: 'gpt-5.6-terra', text: '合菜', fallback: 'llm' });
