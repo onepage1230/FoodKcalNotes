@@ -1,5 +1,6 @@
 // 候選餐點歸納（spec repeat-meals「候選的選取與顯示規則」、ADR 0011）。純函式：不碰資料庫與時鐘，「現在」由呼叫端傳入。
 import { normalize, kcal } from './journal.js';
+import { unresolvedCount } from '../client/unresolved.js';
 
 export const RANGE_DAYS = 30; // 今天往前第 1～30 天計入，第 31 天起不計；今天自己的餐點不歸納，只用來判斷是否已記
 const WINDOW_MINUTES = 90; // 兩筆時間相差 90 分鐘內（含）視為同一餐的時段
@@ -46,8 +47,9 @@ const stillPending = (c, t, past) => !shareItem(c.latest, t) && c.meals.some(a =
 function finalize(ranked, past, todays, nowMinutes) {
   return ranked.filter(c => toMinutes(c.time) <= nowMinutes && todays.every(t => !near(t, c) || stillPending(c, t, past)))
     .slice(0, LIMIT).sort((a, b) => toMinutes(a.time) - toMinutes(b.time))
-    .map(({ latest: m, meals, time }) => ({ mealId: m.id, name: m.name, items: m.items.map(i => ({ name: i.name, grams: i.grams })),
-      kcal: m.items.reduce((s, i) => s + kcal(i), 0), time, count: meals.length }));
+    .map(({ latest: m, meals, time }) => { const unresolved = unresolvedCount(m.items); // 待填項數，有才回傳：總熱量要標「至少」
+      return { mealId: m.id, name: m.name, items: m.items.map(i => ({ name: i.name, grams: i.grams })),
+        kcal: m.items.reduce((s, i) => s + kcal(i), 0), ...(unresolved && { unresolved }), time, count: meals.length }; });
 }
 // 依合併鍵分組；每組記錄最近一次（latest）與所有出現的餐點（meals）。
 function group(meals) {
