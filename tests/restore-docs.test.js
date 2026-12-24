@@ -25,17 +25,21 @@ async function setup(t) {
   const old = Date.now() / 1000 - 3 * 86400; for (const name of ALL) fs.utimesSync(path.join(source, 'backups', name), old, old);
   const copy = (from, to) => fs.cpSync(from, to, { recursive: true, preserveTimestamps: true }); copy(source, path.join(root, 'live'));
   const calls = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [];
+  // 替身只寫一次，行為由環境變數決定（macOS 每次執行新寫的程式都要先檢查，很慢）。cp 失敗：寫到一半磁碟滿了。
+  const real = name => `PATH=/usr/bin:/bin exec ${name} "$@"`, serve = `echo "$NAME $*" >> '${log}'
+[ -z "$SERVE" ] || [ "$1" = stop ] || exec '${process.execPath}' --input-type=module -e 'import { createSnapshots } from "${new URL('../server/snapshot.js', import.meta.url)}"; await createSnapshots({ dataDirectory: process.argv[1], log() {} }).run();' "$SERVE"`;
+  const bodies = { sudo: '[ -z "$GREEDY" ] || cat > /dev/null\nexec "$@"', chown: '', 'docker-compose': serve, npm: serve, ...Object.fromEntries(['ls', 'mkdir', 'cp', 'mv', 'rm'].map(name => [name, real(name)])) };
+  for (const [name, body] of Object.entries(bodies)) fs.writeFileSync(path.join(bin, name), `#!/bin/sh
+NAME=${name}; if [ "$FAIL" = ${name} ]; then case "$*" in *"$ON"*) ${name === 'cp' ? '/usr/bin/head -c 100 "$1" > "$2"; ' : ''}exit 1;; esac; fi
+${body}
+`, { mode: 0o755 });
   // files：要還原的日誌。fail：失敗的指令，on 限定只在處理某一本時失敗。serve：啟動服務時真的執行一次快照檢查。greedy：sudo 詢問密碼時讀掉後面貼上的內容。
   return { calls, live: () => { const dir = path.join(root, `case ${count++}`); copy(path.join(root, 'live'), dir); return dir; },
-    run(shell, block, dir, { files = [OWNER], fail, on = '', serve, greedy } = {}) {
-      fs.rmSync(bin, { recursive: true }); fs.mkdirSync(bin); fs.rmSync(log, { force: true });
-      const stub = (name, body) => fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body, { mode: 0o755 });
-      const start = serve ? `case "$*" in stop) ;; *) exec '${process.execPath}' --input-type=module -e 'import { createSnapshots } from "${new URL('../server/snapshot.js', import.meta.url)}"; await createSnapshots({ dataDirectory: process.argv[1], log() {} }).run();' '${dir}';; esac` : '';
-      stub('sudo', `${greedy ? 'cat > /dev/null\n' : ''}exec "$@"`); stub('chown', ''); for (const name of ['docker-compose', 'npm']) stub(name, `echo "${name} $*" >> '${log}'\n${start}`);
-      if (fail) { const real = fs.existsSync(path.join(bin, fail)) ? '' : `PATH=/usr/bin:/bin exec ${fail} "$@"`; // cp：寫到一半磁碟滿了
-        stub(fail, `case "$*" in *'${on}'*) ${fail === 'cp' ? 'head -c 100 "$1" > "$2"; ' : ''}exit 1;; esac\n${real}`); }
+    run(shell, block, dir, { files = [OWNER], fail = '', on = '', serve = false, greedy = false } = {}) {
+      fs.rmSync(log, { force: true });
       // zsh -f：不讀 ~/.zshenv，否則它改過的 PATH 可能讓真的 npm、docker-compose 蓋過替身。
-      return spawnSync(shell, shell.endsWith('zsh') ? ['-f'] : [], { cwd: dir, input: block.replace(/^D=.*$/m, `D='${dir}'`).replace(/^set -- .*$/m, `set -- ${files.join(' ')}`), env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
+      return spawnSync(shell, shell.endsWith('zsh') ? ['-f'] : [], { cwd: dir, input: block.replace(/^D=.*$/m, `D='${dir}'`).replace(/^set -- .*$/m, `set -- ${files.join(' ')}`),
+        env: { PATH: `${bin}:/usr/bin:/bin`, FAIL: fail, ON: on, SERVE: serve ? dir : '', GREEDY: greedy ? '1' : '' }, encoding: 'utf8' });
     } };
 }
 const read = (dir, files = [OWNER]) => files.flatMap(name => [name, name + '-wal'].map(file => fs.readFileSync(path.join(dir, file))));
