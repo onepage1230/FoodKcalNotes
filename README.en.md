@@ -175,8 +175,8 @@ When something fails on the server, each error takes one line in the log. With D
 ```
 
 - **Fields**: the time and the feature that failed (here, a ChatGPT call), then `type` (error type), `status` (HTTP status), `code` (error code) and `at` (code location). Missing fields are left out. `type=timeout` is an AI timeout; `code=ERR_SQLITE_ERROR:11` is a damaged database and `:13` a full disk.
-- **Examples of what is logged**: failed AI calls (even when the fallback service then succeeds), a food left unresolved, an unreachable barcode database, database errors.
-- **No personal content**: these lines never contain the original error message, food names, descriptions, photos, accounts, keys or barcode numbers. Invalid input, stopping a request and cancelling sign-in are not logged. The startup message still prints the pairing code, so delete it before you share the whole log.
+- **Examples of what is logged**: failed AI calls (even when the fallback service then succeeds), a food left unresolved, a web search that did not finish and was replaced by an estimate, an unreachable barcode database, database errors.
+- **No personal content**: these lines never contain the original error message, food names, descriptions, photos, accounts, keys or barcode numbers. Invalid input, stopping a request, cancelling sign-in and a search that finished without a usable source are not logged. The startup message still prints the pairing code, so delete it before you share the whole log.
 - **Retention**: `docker-compose.yml` limits the log to about 30 MB and deletes the oldest content when it is full. Recreating the container, which every update does, removes the old log; a plain restart keeps it. The setting takes effect only when the container is recreated: `sudo docker-compose up -d`. The log tab in the Synology DSM interface may then stop showing content (not verified); use the command above instead.
 
 ## Letting friends use it
