@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadOwnerToken } from '../server/storage.js';
+import { createSnapshots } from '../server/snapshot.js';
 
 async function fixture(t, extra = {}) {
   const account = { client_id: 'oaiapp_test', subject: 'user-1', access_token: 'old-test-token',
@@ -49,8 +50,8 @@ async function fixture(t, extra = {}) {
   const server = createServer();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const journal = createJournal(':memory:');
-  t.after(() => journal.close());
+  const journal = extra.journal || createJournal(':memory:'); // extra.journal：同一本日誌的另一次啟動，由建立它的人關閉
+  if (!extra.journal) t.after(() => journal.close());
   const friends = new Map();
   const journalFor = login => { if (!friends.has(login)) { const j = createJournal(':memory:', { foods: journal, photoLimit: extra.friendPhotoLimit || 0 }); t.after(() => j.close()); extra.onFriend?.(j); friends.set(login, j); } return friends.get(login); };
   const { app, errors, pending } = createApp({ store, origin, oauth, fetcher, journal, ownerLogin: 'owner@example.com', ...extra,
@@ -1578,16 +1579,29 @@ test('換了 Tailscale 身分的分頁：換 session 途中斷線、或由另一
 test('OWNER_LOGIN 改變後重啟：同一個登入名稱換了日誌就不重送；日誌沒變則照常重送', async t => {
   const login = 'owner@example.com', names = async (f, base) => (await (await f.request(journalUrl, undefined, base)).json()).meals.map(m => m.name);
   const start = async server => { const b = await browser(server, { base: tsRemote(login) }); return { b, api: await b.tab() }; };
-  const owner = await fixture(t), same = await fixture(t), moved = await fixture(t, { ownerLogin: 'new@example.com' });
+  const owner = await fixture(t), same = await fixture(t, { journal: owner.journal }), moved = await fixture(t, { journal: owner.journal, ownerLogin: 'new@example.com' });
   let { b, api } = await start(owner); b.server = same; await api('/api/meals', meal); assert.deepEqual(await names(same), [meal.name]);
   for (const [from, to] of [[owner, moved], [moved, owner]]) {
     ({ b, api } = await start(from)); b.server = to; b.sent.length = 0;
     await assert.rejects(api('/api/meals', meal), /身分已變更/); assert.equal(b.count('POST /api/meals'), 1);
-    assert.deepEqual(await names(to, tsRemote(login)), []); assert.deepEqual(await names(to), []);
+    assert.deepEqual(await names(moved, tsRemote(login)), []); assert.deepEqual(await names(owner), [meal.name]);
   }
   // 朋友變成尚未配對的擁有者：回到配對畫面
   ({ b, api } = await start(moved)); b.server = await fixture(t, { ownerToken: OWNER });
   await assert.rejects(api('/api/meals', meal), /尚未配對/); assert.equal(b.sent.at(-1), '配對畫面');
+});
+test('日誌識別值：擁有者的本機與遠端相同，朋友各不相同；不含登入名稱，未配對的狀態、匯出與管理頁都不帶', async t => {
+  const f = await fixture(t), read = async (path, base) => (await f.request(path, undefined, base)).json(), id = async base => (await read('/api/status', base)).journal;
+  const [local, remote, a, b] = [await id(), await id(tsRemote('owner@example.com')), await id(tsRemote('a@example.com')), await id(tsRemote('b@example.com'))];
+  assert.equal(remote, local); assert.equal(new Set([local, a, b]).size, 3); for (const value of [local, a, b]) assert.match(value, /^[\w-]{20,}$/);
+  for (const path of ['/api/export', '/api/admin/journals', '/api/admin/journals/owner', journalUrl]) assert.ok(!JSON.stringify(await read(path)).includes(local), path);
+  const locked = await fixture(t, { ownerToken: OWNER }); assert.equal('journal' in await (await locked.request('/api/status')).json(), false);
+});
+test('從快照還原的日誌是同一本：識別值不變', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'journal-id-')), open = []; t.after(() => { open.forEach(j => j.close()); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  const id = async file => { const journal = createJournal(file); open.push(journal); return (await (await (await fixture(t, { journal })).request('/api/status')).json()).journal; };
+  const live = await id(path.join(dir, 'meals.sqlite')); await createSnapshots({ dataDirectory: dir, log() {} }).run();
+  assert.equal(await id(path.join(dir, 'backups/meals.sqlite')), live); assert.notEqual(await id(path.join(dir, 'other.sqlite')), live);
 });
 test('OWNER_TOKEN 關閉（預設）：本機不需配對，/api/pair 404，狀態不帶 pairing', async t => {
   const f = await fixture(t);
