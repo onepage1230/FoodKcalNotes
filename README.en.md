@@ -152,7 +152,7 @@ To keep the service always on without a laptop, run it with Docker on a NAS or L
 3. Pair (Docker defaults to `OWNER_TOKEN=1`, see "Owner pairing" above):
    - **Phone**: open the `https://…ts.net…/?pair=…` URL printed by `sudo docker-compose logs foodkcal`, or open the ts.net URL and paste the code on the pairing screen. If the home-screen app shows the pairing screen again, paste the code inside the app.
    - **Computer** (through the SSH tunnel, see below): open `http://127.0.0.1:3000/?pair=…`, or paste the code on the pairing screen.
-   - The code can also be read with `sudo cat <DATA_DIR>/owner.token`. NAS administrators who can read Docker logs (`docker logs`) or the data folder can see it.
+   - The code can also be read with `sudo cat <DATA_DIR>/owner.token`. NAS administrators who can read Docker logs (`docker logs`) or the data folder can see it. Once the log is full its oldest content is deleted, so use this method if the startup message is gone.
 4. Update: `git pull && sudo docker-compose up -d --build`. The pairing code stays the same, so paired devices do not need to pair again. After updating from an older version without pairing, each device shows the pairing screen once; pair as in step 3. To turn pairing off, set `OWNER_TOKEN=0` in `.env` (an empty value still means on).
 
 Notes:
@@ -165,6 +165,19 @@ Notes:
   - After restarting sshd, **existing SSH sessions keep the old setting**: reconnect. If a stale `ssh` still holds local port 3000, the new forward fails (check with `lsof -nP -iTCP:3000 -sTCP:LISTEN`).
   - If a proxy tool such as Surge interferes with 127.0.0.1, compare against `curl --noproxy '*'` to tell whether the proxy is intercepting.
 - Backup: copy `DATA_DIR` daily with an external tool, and restore only from its `backups/` folder. For which files to back up and the restore steps, see [Data location and backups](#data-location-and-backups).
+
+### Viewing the error log
+
+When something fails on the server, each error takes one line in the log. With Docker, run `sudo docker-compose logs foodkcal | grep '錯誤'` (錯誤 means "error"). With `npm start` or `start.bat`, the lines appear in the terminal.
+
+```text
+[錯誤] 2026-12-24 20:10:01 AI chatgpt gpt-5.6-terra type=Error status=429 code=usage_limit_reached at=server/app.js:261
+```
+
+- **Fields**: the time and the feature that failed (here, a ChatGPT call), then `type` (error type), `status` (HTTP status), `code` (error code) and `at` (code location). Missing fields are left out. `type=timeout` is an AI timeout; `code=ERR_SQLITE_ERROR:11` is a damaged database and `:13` a full disk.
+- **Examples of what is logged**: failed AI calls (even when the fallback service then succeeds), a food left unresolved, an unreachable barcode database, database errors.
+- **No personal content**: these lines never contain the original error message, food names, descriptions, photos, accounts, keys or barcode numbers. Invalid input, stopping a request and cancelling sign-in are not logged. The startup message still prints the pairing code, so delete it before you share the whole log.
+- **Retention**: `docker-compose.yml` limits the log to about 30 MB and deletes the oldest content when it is full. Recreating the container, which every update does, removes the old log; a plain restart keeps it. The setting takes effect only when the container is recreated: `sudo docker-compose up -d`. The log tab in the Synology DSM interface may then stop showing content (not verified); use the command above instead.
 
 ## Letting friends use it
 
