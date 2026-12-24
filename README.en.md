@@ -233,23 +233,30 @@ On Windows the folder is `%USERPROFILE%\.my-chatgpt-local`, and it can be reloca
 - The service writes a daily snapshot of every journal to `backups/`. At startup it takes one if there is none or the last one is at least 24 hours old, and it checks again every hour. A new snapshot replaces the previous one only after it passes a check. If a snapshot fails, the previous one stays and the service log prints 日誌快照失敗 (journal snapshot failed) with the reason.
 - **Do not restore from a `meals.sqlite` that was copied while the service was running.** It and its `-wal` were not copied at the same instant, so the database can be corrupt without any warning. A snapshot is a single file and does not have this problem.
 - Files to back up: `backups/`, `credentials.json`, and `owner.token` (when pairing is on). The last two are plain text on macOS/Linux, so choose a backup destination you trust. You can also leave them out: after a restore, sign in to the AI services and pair your devices again. Backing up the whole folder works too; to save space, exclude the top-level `meals.sqlite*` and `friends/`.
+- On Windows, `credentials.json` is encrypted. Back it up together with `master.key`, or leave both out and sign in again after a restore; with `credentials.json` alone the service does not start. `master.key` is protected by DPAPI, so only the same Windows user on the same computer can open it.
 - Only the latest snapshot of each journal is kept, so disk use is about twice the size of the journals. Older versions are up to your external backup tool.
-- If credentials can't be decrypted on Windows after switching computers or user accounts: delete `credentials.json` and `master.key`, then sign in / set the API key again. The journal is unaffected.
+- If credentials can't be decrypted on Windows after switching computers or user accounts, or reinstalling Windows: delete `credentials.json` and `master.key`, then sign in / set the API key again. The journal is unaffected.
 
 #### Restore from a snapshot
 
-A restore replaces the current journal with the snapshot, and anything recorded after the snapshot is lost. To keep the current file, copy it elsewhere after you stop the service.
+A restore replaces the current journal with the snapshot, and anything recorded after the snapshot is lost. To keep the current file, copy it (and its `-wal`, if there is one) elsewhere after you stop the service.
 
 On a new machine, do not start the service before the restore is done: the service creates an empty journal and snapshots it, which can replace the copy in `backups/` as soon as it starts. If you have already started it, use the snapshot from your external backup.
 
-**Docker** (run in the project folder; set `D` to `DATA_DIR` from `.env`):
+Paste the whole block in the project folder. Each step runs only if the one before it succeeded. If it stops with an error or is interrupted, **do not start the service**: fix the cause and paste the whole block again. If the error came before `rm`, the current journal is unchanged, so you can also give up on the restore and start the service as it was. `rm` deletes the old journal's `-wal`, which would corrupt the restored file if it stayed.
+
+**Docker** (set `D` to `DATA_DIR` from `.env`):
 
 ```sh
 D=/volume1/docker/foodkcal/journal
-sudo docker-compose stop
-sudo cp "$D/backups/meals.sqlite" "$D/meals.sqlite"
-sudo rm -f "$D/meals.sqlite-wal" "$D/meals.sqlite-shm"   # required: an old -wal corrupts the restored file
-sudo chown -R 1000:1000 "$D"
+F=meals.sqlite
+sudo ls -l "$D/backups/$F" &&
+sudo docker-compose stop &&
+sudo mkdir -p -m 700 "$D/friends" &&
+sudo cp "$D/backups/$F" "$D/$F.tmp" &&
+sudo chown -R 1000:1000 "$D" &&
+sudo mv -f "$D/$F.tmp" "$D/$F" &&
+sudo rm -f "$D/$F-wal" "$D/$F-shm" &&
 sudo docker-compose up -d
 ```
 
@@ -257,14 +264,18 @@ sudo docker-compose up -d
 
 ```sh
 D=~/.my-chatgpt-local
-cp "$D/backups/meals.sqlite" "$D/meals.sqlite"
-rm -f "$D/meals.sqlite-wal" "$D/meals.sqlite-shm"
+F=meals.sqlite
+ls -l "$D/backups/$F" &&
+mkdir -p -m 700 "$D/friends" &&
+cp "$D/backups/$F" "$D/$F.tmp" &&
+mv -f "$D/$F.tmp" "$D/$F" &&
+rm -f "$D/$F-wal" "$D/$F-shm" &&
 npm start
 ```
 
-On Windows, do the same: close the service, copy `backups\meals.sqlite` one level up over the old file, delete `meals.sqlite-wal` and `meals.sqlite-shm` if they exist, then run `start.bat`.
+On Windows, do the same: close the service and copy `backups\meals.sqlite` one level up as `meals.sqlite.tmp`. Once the copy has succeeded, delete `meals.sqlite`, `meals.sqlite-wal` and `meals.sqlite-shm` (skip any that do not exist), then rename `meals.sqlite.tmp` to `meals.sqlite`. Run `start.bat` only when all of this is done.
 
-To restore another identity's journal, use `friends/meals-<id>.sqlite` in place of all three file names. The steps are the same.
+To restore another identity's journal, change `F` to `friends/meals-<id>.sqlite` (see `backups/friends/` for the names) and run the block once per journal. On a new machine, restore `meals.sqlite` first, because the block ends by starting the service. A new machine has no `friends/` folder; the commands create it (mode 700, owned by uid 1000 with Docker). On Windows, create it yourself.
 
 ## Privacy
 
